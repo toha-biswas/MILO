@@ -1,5 +1,8 @@
 import base64
 import html
+import json
+import re
+from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
@@ -20,57 +23,128 @@ from modules.general_chat import get_general_response
 
 
 # ============================================================
-# CONFIGURATION
+# 1. PAGE CONFIGURATION & INITIALIZATION
 # ============================================================
 
 st.set_page_config(
-    page_title="MILO | AI Experience",
-    page_icon="🤖",
+    page_title="Milo | Your Smart AI Assistant",
+    page_icon="✦",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-MUSIC_PATH = STATIC_DIR / "milo_music.mp3"
 
 initialize_memory()
 
-st.session_state.setdefault("milo_open", False)
+# Session state defaults (strictly isolated from backend memory keys)
+st.session_state.setdefault("show_onboarding", True)
+st.session_state.setdefault("user_name", "")
 st.session_state.setdefault("chat_mode", "General Chat")
-st.session_state.setdefault("quick_prompt", None)
+st.session_state.setdefault("view_mode", "chat")  # "chat" | "voice"
+st.session_state.setdefault("show_doc_drawer", False)
+st.session_state.setdefault("pending_prompt", None)
+st.session_state.setdefault("voice_draft", "")
+st.session_state.setdefault("voice_status", "Ready — click Start Listening to speak")
+st.session_state.setdefault("speak_text_queue", None)
+st.session_state.setdefault("speak_msg_index", None)
+st.session_state.setdefault("session_threads", [])
+st.session_state.setdefault("active_thread_title", "Current Session")
+
+# User & Voice Settings — Default to Text Read Mode (no auto-talking!)
+st.session_state.setdefault("theme_accent", "Milo Pastel Lavender")
+st.session_state.setdefault("voice_enabled", True)
+st.session_state.setdefault("voice_auto_speak", False)  # False = Text Read, True = Voice Sunna
+st.session_state.setdefault("voice_rate", 1.0)
+st.session_state.setdefault("voice_lang", "en-US")
+st.session_state.setdefault("voice_gender_pref", "Auto / Default")
+
+ACCENT_PRESETS = {
+    "Milo Pastel Lavender": {
+        "primary": "#8B5CF6",
+        "secondary": "#A78BFA",
+        "peach": "#FCE7D8",
+        "lavender": "#E5D4FA",
+        "glow_p": "rgba(167, 139, 250, 0.28)",
+        "glow_b": "rgba(252, 231, 216, 0.45)",
+    },
+    "Soft Peach & Rose": {
+        "primary": "#EC4899",
+        "secondary": "#F472B6",
+        "peach": "#FFE4E6",
+        "lavender": "#F3E8FF",
+        "glow_p": "rgba(244, 114, 182, 0.24)",
+        "glow_b": "rgba(255, 228, 230, 0.45)",
+    },
+    "Sky Mist & Lilac": {
+        "primary": "#6366F1",
+        "secondary": "#38BDF8",
+        "peach": "#E0F2FE",
+        "lavender": "#EDE9FE",
+        "glow_p": "rgba(99, 102, 241, 0.24)",
+        "glow_b": "rgba(224, 242, 254, 0.45)",
+    },
+}
+
+LANG_OPTIONS = {
+    "English (US)": "en-US",
+    "English (India)": "en-IN",
+    "English (UK)": "en-GB",
+    "Hindi (India)": "hi-IN",
+    "Spanish (ES)": "es-ES",
+    "French (FR)": "fr-FR",
+    "German (DE)": "de-DE",
+    "Japanese (JP)": "ja-JP",
+}
 
 
 # ============================================================
-# MEDIA LOADER (CACHED BASE64 MP3)
+# 2. BACKEND EXECUTION BRIDGE (EXISTING MODULES UNCHANGED)
 # ============================================================
 
-@st.cache_data(show_spinner=False)
-def get_music_source(music_path_str: str) -> str | None:
-    path = Path(music_path_str)
-    if not path.is_file():
-        return None
-    if path.stat().st_size <= 25 * 1024 * 1024:
-        encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-        return f"data:audio/mpeg;base64,{encoded}"
-    return "/app/static/milo_music.mp3"
+def clean_markdown_for_speech(text: str) -> str:
+    """Strip heavy markdown symbols so Web Speech TTS reads naturally."""
+    cleaned = re.sub(r"```[\s\S]*?```", " Code snippet omitted. ", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"[#*_~>|\[\]]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:2400]
 
 
-# ============================================================
-# HELPER: PROCESS USER PROMPT (MANUAL OR ONE-CLICK QUICK ACTION)
-# ============================================================
+def archive_current_session_if_needed():
+    history = get_chat_history(limit=100)
+    if not history:
+        return
+    first_user = next((m.get("content", "") for m in history if m.get("role") == "user"), "")
+    title = (first_user[:36] + "...") if len(first_user) > 36 else (first_user or "Session")
+    st.session_state.session_threads.insert(
+        0,
+        {
+            "title": title,
+            "mode": st.session_state.chat_mode,
+            "count": len(history),
+            "time": datetime.now().strftime("%I:%M %p"),
+            "messages": list(history),
+        },
+    )
+    st.session_state.session_threads = st.session_state.session_threads[:12]
 
-def handle_user_prompt(question: str):
-    with st.spinner("MILO is thinking..."):
+
+def execute_milo_query(question: str):
+    """Routes user query to existing general_chat or document_chat modules."""
+    question = (question or "").strip()
+    if not question:
+        return
+
+    with st.spinner("Milo is thinking..."):
         try:
-            if st.session_state.chat_mode == "General Chat":
-                answer = get_general_response(question)
-            else:
+            if st.session_state.chat_mode == "Document Chat":
                 document_text = st.session_state.get("document_text", "")
                 if not document_text:
                     answer = (
-                        "Document Chat mode is now active! Please upload a readable "
-                        "PDF or PPTX file from the sidebar on the left, then ask your question."
+                        "Document Chat is active, but no file is loaded yet. "
+                        "Tap the **＋** icon inside the input bar to upload a **PDF** or **PPTX** file."
                     )
                 else:
                     recent_history = get_chat_history(limit=10)
@@ -80,1062 +154,546 @@ def handle_user_prompt(question: str):
                         recent_history,
                     )
                     answer = get_ai_response(prompt)
+            else:
+                answer = get_general_response(question)
 
             add_message("user", question)
             add_message("assistant", str(answer))
 
+            # Speak automatically ONLY when user selected "Voice Sunna" mode
+            if st.session_state.voice_enabled and st.session_state.voice_auto_speak:
+                st.session_state.speak_text_queue = clean_markdown_for_speech(str(answer))
+                st.session_state.speak_msg_index = len(get_chat_history(limit=200)) - 1
+            else:
+                st.session_state.speak_text_queue = None
+
         except Exception as exc:
-            answer = f"Sorry, I couldn't complete that request. Error: {exc}"
+            err_msg = (
+                f"I ran into an issue connecting to the AI engine: `{exc}`. "
+                "Please verify your `GROQ_API_KEY` in `.streamlit/secrets.toml` or environment variables and try again."
+            )
             add_message("user", question)
-            add_message("assistant", answer)
+            add_message("assistant", err_msg)
+
+
+def regenerate_last_response():
+    """Removes the last assistant reply and re-runs the preceding user prompt."""
+    history = get_chat_history(limit=200)
+    if not history:
+        return
+
+    last_user_prompt = None
+    trimmed = list(history)
+    if trimmed and trimmed[-1].get("role") == "assistant":
+        trimmed.pop()
+    if trimmed and trimmed[-1].get("role") == "user":
+        last_user_prompt = trimmed[-1].get("content", "")
+        trimmed.pop()
+
+    if not last_user_prompt:
+        return
+
+    clear_chat()
+    for msg in trimmed:
+        add_message(msg.get("role", "user"), msg.get("content", ""))
+
+    execute_milo_query(last_user_prompt)
 
 
 # ============================================================
-# DESIGN SYSTEM & FULL-SCREEN 3D HOLOGRAPHIC RADAR HUD THEME
+# 3. MILO PASTEL LAVENDER & PEACH GLASS DESIGN SYSTEM (CSS)
 # ============================================================
 
-st.html("""
+palette = ACCENT_PRESETS.get(st.session_state.theme_accent, ACCENT_PRESETS["Milo Pastel Lavender"])
+
+st.html(f"""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700&display=swap');
 
-:root {
-    --red: #ff304f;
-    --pink: #ff5c7c;
-    --crimson-deep: #b81131;
-    --cyan: #00e5ff;
-    --dark: #07070b;
-    --panel: #0e0e14;
-    --border: rgba(255, 255, 255, 0.08);
-    --border-crimson: rgba(255, 48, 79, 0.38);
-    --text: #f5f5f7;
-    --text-muted: #9a9aa6;
-    --green: #62e6a4;
-}
+:root {{
+    --bg-lavender: {palette["lavender"]};
+    --bg-peach: {palette["peach"]};
+    --accent-primary: {palette["primary"]};
+    --accent-secondary: {palette["secondary"]};
+    --glow-primary: {palette["glow_p"]};
+    --glow-peach: {palette["glow_b"]};
+    --text-main: #18181B;
+    --text-muted: #6B7280;
+    --glass-card: rgba(255, 255, 255, 0.78);
+    --glass-card-hover: rgba(255, 255, 255, 0.96);
+    --border-soft: rgba(255, 255, 255, 0.92);
+}}
 
-html, body, [class*="css"] {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    color: var(--text);
-}
+html, body, [class*="css"] {{
+    font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--text-main);
+}}
 
-.stApp {
-    background: var(--dark);
-}
+/* Full viewport pastel canvas */
+html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
+    background:
+        radial-gradient(circle at 20% 18%, var(--bg-lavender) 0%, transparent 52%),
+        radial-gradient(circle at 82% 78%, var(--bg-peach) 0%, transparent 58%),
+        linear-gradient(155deg, #EDE3FB 0%, #F7F4FC 48%, #FBF1EA 100%) !important;
+    background-attachment: fixed !important;
+    min-height: 100vh !important;
+    overflow-x: hidden;
+}}
 
-#MainMenu, footer, header[data-testid="stHeader"] {
+/* Eliminate Streamlit's dark bottom bar container */
+[data-testid="stBottom"],
+[data-testid="stBottom"] > div,
+[data-testid="stBottomBlockContainer"],
+.stChatFloatingInputContainer {{
     background: transparent !important;
-}
+    background-color: transparent !important;
+    box-shadow: none !important;
+    border: none !important;
+}}
 
-#MainMenu, footer {
+#MainMenu, footer {{
     visibility: hidden;
-}
+}}
 
-.main .block-container {
-    max-width: 1250px;
-    padding-top: 3rem;
+header[data-testid="stHeader"] {{
+    background: rgba(247, 244, 252, 0.45) !important;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid rgba(139, 92, 246, 0.08);
+}}
+
+.main .block-container {{
+    max-width: 780px;
+    padding-top: 1.4rem;
+    padding-bottom: 3.5rem;
     position: relative;
     z-index: 2;
-}
+}}
 
 /* ============================================================
-   FULL-SCREEN 3D HOLOGRAPHIC RADAR RINGS BACKGROUND
+   TRANSLUCENT LIGHT GLASS SIDEBAR
    ============================================================ */
-.milo-radar-bg {
-    position: fixed;
-    inset: 0;
-    z-index: 0;
-    overflow: hidden;
-    background-color: #05060b;
-    background-image:
-        radial-gradient(ellipse at 50% 50%, rgba(0, 229, 255, 0.13) 0%, rgba(255, 48, 79, 0.10) 40%, rgba(5, 6, 11, 0.96) 82%),
-        linear-gradient(rgba(0, 229, 255, 0.055) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(0, 229, 255, 0.055) 1px, transparent 1px);
-    background-size: 100% 100%, 46px 46px, 46px 46px;
-    pointer-events: none;
-}
+section[data-testid="stSidebar"] {{
+    background: rgba(255, 255, 255, 0.84) !important;
+    backdrop-filter: blur(24px) !important;
+    -webkit-backdrop-filter: blur(24px) !important;
+    border-right: 1px solid rgba(139, 92, 246, 0.12) !important;
+}}
 
-/* Full-Viewport Centered 3D Perspective Stage */
-.milo-bg-stage {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 155vmax;
-    height: 155vmax;
-    transform: translate(-50%, -50%) perspective(920px) rotateX(56deg);
-    transform-style: preserve-3d;
+section[data-testid="stSidebar"] * {{
+    color: #18181B;
+}}
+
+section[data-testid="stSidebar"] hr {{
+    border-color: rgba(139, 92, 246, 0.12);
+    margin: 0.85rem 0;
+}}
+
+.milo-brand-header {{
     display: flex;
     align-items: center;
-    justify-content: center;
-}
+    gap: 10px;
+    padding: 4px 2px 10px 2px;
+}}
 
-/* Concentric Topographic Radar Rings spanning full screen */
-.milo-bg-ring {
-    position: absolute;
+.milo-brand-orb-mini {{
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%);
-}
+    background: radial-gradient(circle at 30% 30%, #FFFFFF 0%, #C4B5FD 45%, #8B5CF6 90%);
+    box-shadow: 0 4px 14px rgba(139, 92, 246, 0.35);
+    flex-shrink: 0;
+}}
 
-.milo-bg-ring-1 {
-    width: 24vmax;
-    height: 24vmax;
-    border: 1.5px solid rgba(0, 229, 255, 0.42);
-    box-shadow: 0 0 32px rgba(0, 229, 255, 0.24), inset 0 0 24px rgba(0, 229, 255, 0.16);
-    animation: bgSpinCW 18s linear infinite;
-}
+.milo-brand-name {{
+    font-weight: 800;
+    font-size: 20px;
+    letter-spacing: -0.4px;
+    color: #18181B;
+}}
 
-.milo-bg-ring-2 {
-    width: 44vmax;
-    height: 44vmax;
-    border: 2px dashed rgba(255, 48, 79, 0.36);
-    box-shadow: 0 0 40px rgba(255, 48, 79, 0.16);
-    animation: bgSpinCCW 28s linear infinite;
-}
-
-.milo-bg-ring-3 {
-    width: 68vmax;
-    height: 68vmax;
-    border: 1.5px solid rgba(0, 229, 255, 0.26);
-    border-top-color: rgba(255, 48, 79, 0.52);
-    border-bottom-color: rgba(0, 229, 255, 0.58);
-    animation: bgSpinCW 38s linear infinite;
-}
-
-.milo-bg-ring-4 {
-    width: 94vmax;
-    height: 94vmax;
-    border: 2px dashed rgba(0, 229, 255, 0.20);
-    animation: bgSpinCCW 52s linear infinite;
-}
-
-.milo-bg-ring-5 {
-    width: 124vmax;
-    height: 124vmax;
-    border: 1px solid rgba(255, 48, 79, 0.22);
-    border-left-color: rgba(0, 229, 255, 0.42);
-    border-right-color: rgba(255, 48, 79, 0.42);
-    animation: bgSpinCW 68s linear infinite;
-}
-
-/* Full-Screen Sweeping Conic Radar Beam */
-.milo-bg-sweep {
-    position: absolute;
-    width: 128vmax;
-    height: 128vmax;
-    border-radius: 50%;
-    top: 50%;
-    left: 50%;
-    background: conic-gradient(
-        from 0deg,
-        rgba(0, 229, 255, 0.26) 0deg,
-        rgba(0, 229, 255, 0.08) 28deg,
-        rgba(255, 48, 79, 0.06) 55deg,
-        transparent 110deg,
-        transparent 360deg
-    );
-    animation: bgSweep 9s linear infinite;
-}
-
-/* Expanding Pulse Wave */
-.milo-bg-pulse {
-    position: absolute;
-    width: 30vmax;
-    height: 30vmax;
-    border-radius: 50%;
-    top: 50%;
-    left: 50%;
-    border: 2px solid rgba(0, 229, 255, 0.45);
-    animation: bgRadarPulse 5.5s ease-out infinite;
-}
-
-.milo-bg-pulse-red {
-    position: absolute;
-    width: 30vmax;
-    height: 30vmax;
-    border-radius: 50%;
-    top: 50%;
-    left: 50%;
-    border: 2px solid rgba(255, 48, 79, 0.42);
-    animation: bgRadarPulse 5.5s ease-out 2.75s infinite;
-}
-
-/* Glowing Target Nodes Across Both Left & Right Sides */
-.milo-bg-node {
-    position: absolute;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-}
-
-.milo-node-cyan-1 {
-    top: 22%;
-    left: 24%;
-    background: var(--cyan);
-    box-shadow: 0 0 18px var(--cyan), 0 0 36px var(--cyan);
-    animation: nodeBlink 3.2s ease-in-out infinite;
-}
-
-.milo-node-cyan-2 {
-    top: 74%;
-    left: 72%;
-    background: var(--cyan);
-    box-shadow: 0 0 18px var(--cyan), 0 0 36px var(--cyan);
-    animation: nodeBlink 4.1s ease-in-out 1.1s infinite;
-}
-
-.milo-node-red-1 {
-    top: 30%;
-    left: 78%;
-    background: var(--red);
-    box-shadow: 0 0 20px var(--red), 0 0 40px var(--red);
-    animation: nodeBlink 3.6s ease-in-out 0.6s infinite;
-}
-
-.milo-node-red-2 {
-    top: 76%;
-    left: 22%;
-    background: var(--red);
-    box-shadow: 0 0 20px var(--red), 0 0 40px var(--red);
-    animation: nodeBlink 4.4s ease-in-out 1.9s infinite;
-}
-
-/* Crosshair & HUD Corner Telemetry Framing the Full Screen */
-.milo-bg-crosshair-h {
-    position: absolute;
-    top: 50%;
-    left: 0;
-    right: 0;
-    height: 1px;
-    background: linear-gradient(90deg, transparent 0%, rgba(0, 229, 255, 0.22) 25%, rgba(255, 48, 79, 0.28) 50%, rgba(0, 229, 255, 0.22) 75%, transparent 100%);
-}
-
-.milo-bg-crosshair-v {
-    position: absolute;
-    left: 50%;
-    top: 0;
-    bottom: 0;
-    width: 1px;
-    background: linear-gradient(180deg, transparent 0%, rgba(0, 229, 255, 0.22) 25%, rgba(255, 48, 79, 0.28) 50%, rgba(0, 229, 255, 0.22) 75%, transparent 100%);
-}
-
-.milo-hud-corner {
-    position: fixed;
-    font-family: 'JetBrains Mono', monospace;
+.milo-brand-badge {{
     font-size: 10px;
     font-weight: 700;
-    letter-spacing: 2.4px;
-    color: rgba(0, 229, 255, 0.34);
-    z-index: 1;
-    pointer-events: none;
-}
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: #18181B;
+    color: #FFFFFF;
+}}
 
-.milo-corner-tr { top: 22px; right: 28px; }
-.milo-corner-br { bottom: 20px; right: 28px; color: rgba(255, 48, 79, 0.38); }
-.milo-corner-bl { bottom: 20px; left: 28px; }
+.milo-sidebar-label {{
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 1.4px;
+    color: #6B7280;
+    text-transform: uppercase;
+    margin: 10px 0 6px 0;
+}}
 
-/* Subtle Vignette for Crisp Text Contrast */
-.milo-overlay {
-    position: absolute;
-    inset: 0;
-    background:
-        radial-gradient(circle at 50% 50%, transparent 32%, rgba(4, 5, 9, 0.72) 100%),
-        linear-gradient(90deg, rgba(5, 6, 10, 0.62) 0%, rgba(5, 6, 10, 0.24) 55%, rgba(5, 6, 10, 0.35) 100%);
-}
-
-/* ============================================================
-   SIDEBAR
-   ============================================================ */
-section[data-testid="stSidebar"] {
-    background: rgba(11, 11, 16, 0.94);
-    backdrop-filter: blur(18px);
-    -webkit-backdrop-filter: blur(18px);
-    border-right: 1px solid var(--border);
-}
-
-section[data-testid="stSidebar"] hr {
-    border-color: var(--border);
-    margin: 1rem 0;
-}
-
-section[data-testid="stSidebar"] div[role="radiogroup"] {
-    gap: 8px;
-}
-
-section[data-testid="stSidebar"] div[role="radiogroup"] label {
-    background: rgba(255, 255, 255, 0.025);
-    border: 1px solid var(--border);
-    border-radius: 11px;
+.milo-history-pill {{
+    background: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(139, 92, 246, 0.22);
+    border-radius: 14px;
     padding: 9px 12px;
-    transition: all 0.2s ease;
-}
+    margin-bottom: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #18181B;
+    box-shadow: 0 4px 12px rgba(139, 92, 246, 0.05);
+}}
 
-section[data-testid="stSidebar"] div[role="radiogroup"] label:hover {
-    border-color: var(--border-crimson);
-    background: rgba(255, 48, 79, 0.06);
-}
+.milo-history-meta {{
+    font-size: 11px;
+    font-weight: 500;
+    color: #6B7280;
+    margin-top: 2px;
+}}
 
 /* ============================================================
-   LANDING HERO
+   SCREEN 2: IRIDESCENT PEARL ORB & GREETING
    ============================================================ */
-.milo-ready-pill {
+.milo-brand-chip {{
     display: inline-flex;
     align-items: center;
-    gap: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    gap: 8px;
+    background: rgba(255, 255, 255, 0.82);
+    border: 1px solid #FFFFFF;
     border-radius: 999px;
-    padding: 9px 18px;
-    color: #e4e4ec;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 10.5px;
-    letter-spacing: 2.8px;
+    padding: 7px 16px;
+    font-size: 13px;
     font-weight: 700;
-    background: rgba(14, 14, 20, 0.65);
-    backdrop-filter: blur(12px);
-}
+    color: #18181B;
+    box-shadow: 0 6px 18px rgba(139, 92, 246, 0.08);
+}}
 
-.milo-ready-dot {
-    width: 7px;
-    height: 7px;
-    background: var(--green);
+.milo-welcome-wrap {{
+    text-align: center;
+    padding: 0.3rem 0 1.1rem 0;
+    animation: fadeSlideUp 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}}
+
+.milo-pearl-orb {{
+    width: 108px;
+    height: 108px;
+    margin: 0 auto 16px auto;
     border-radius: 50%;
-    box-shadow: 0 0 12px var(--green);
-    animation: pulseGlow 2.4s infinite ease-in-out;
-}
-
-.milo-welcome {
-    margin-top: 38px;
-    color: #d8d8e2;
-    font-size: 14.5px;
-    letter-spacing: 0.2px;
-}
-
-.milo-hero {
-    margin-top: 48px;
-    animation: entrance 0.85s cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
-.milo-eyebrow {
-    color: var(--red);
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 11px;
-    letter-spacing: 4.5px;
-    font-weight: 700;
-    margin-bottom: 16px;
-}
-
-.milo-title {
-    color: #ffffff;
-    font-size: clamp(78px, 12.5vw, 150px);
-    font-weight: 900;
-    letter-spacing: -8px;
-    line-height: 0.94;
-    margin: 0;
-    text-shadow: 0 0 70px rgba(255, 48, 79, 0.24);
-}
-
-.milo-title span {
-    background: linear-gradient(135deg, var(--red), var(--pink));
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-}
-
-.milo-subtitle {
-    color: #c5c5d0;
-    font-size: 17px;
-    line-height: 1.85;
-    margin-top: 24px;
-    max-width: 520px;
-}
-
-.milo-meta {
-    color: var(--text-muted);
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 2.8px;
-    margin-top: 38px;
-}
-
-.milo-meta .dot {
-    color: var(--green);
-}
-
-/* ============================================================
-   BUTTONS
-   ============================================================ */
-.stButton > button {
-    background: linear-gradient(115deg, var(--red), var(--crimson-deep));
-    color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    border-radius: 12px;
-    padding: 13px 26px;
-    font-weight: 700;
-    letter-spacing: 0.6px;
-    transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-    box-shadow: 0 8px 28px rgba(255, 48, 79, 0.24);
-}
-
-.stButton > button:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 14px 36px rgba(255, 48, 79, 0.42);
-    border-color: var(--pink);
-    color: #ffffff;
-}
-
-/* Quick Access & Dialog Buttons */
-div[role="dialog"] .stButton > button {
-    background: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    color: #e2e2ee;
-    box-shadow: none;
-    padding: 8px 14px;
-    font-size: 12px;
-    font-weight: 600;
-    border-radius: 999px;
-}
-
-div[role="dialog"] .stButton > button:hover {
-    background: linear-gradient(120deg, rgba(255, 48, 79, 0.24), rgba(0, 229, 255, 0.14));
-    border-color: var(--pink);
-    color: #ffffff;
-    transform: translateY(-1px);
-    box-shadow: 0 6px 20px rgba(255, 48, 79, 0.24);
-}
-
-/* ============================================================
-   MILO AI WORKSPACE DIALOG
-   ============================================================ */
-div[data-testid="stDialog"] > div[role="dialog"] {
     background:
-        radial-gradient(circle at 50% 42%, rgba(255, 48, 79, 0.09) 0%, rgba(0, 229, 255, 0.04) 45%, transparent 70%),
-        rgba(9, 10, 15, 0.97) !important;
-    backdrop-filter: blur(28px);
-    -webkit-backdrop-filter: blur(28px);
-    border: 1px solid rgba(255, 255, 255, 0.09) !important;
-    border-top: 1.5px solid rgba(255, 48, 79, 0.55) !important;
-    border-radius: 22px !important;
+        radial-gradient(circle at 28% 25%, rgba(255, 255, 255, 0.95) 0%, rgba(255, 255, 255, 0.15) 28%, transparent 55%),
+        radial-gradient(circle at 75% 30%, #F9A8D4 0%, transparent 52%),
+        radial-gradient(circle at 30% 75%, #93C5FD 0%, transparent 55%),
+        radial-gradient(circle at 65% 78%, #C4B5FD 0%, #A78BFA 100%);
     box-shadow:
-        0 30px 90px rgba(0, 0, 0, 0.9),
-        0 0 80px rgba(255, 48, 79, 0.14) !important;
-    padding: 1.35rem 1.65rem 1.25rem 1.65rem !important;
-    max-width: 940px !important;
-    width: 94vw !important;
-    animation: modalReveal 0.32s cubic-bezier(0.16, 1, 0.3, 1) both;
-}
+        0 18px 40px rgba(167, 139, 250, 0.35),
+        inset -8px -10px 22px rgba(139, 92, 246, 0.32),
+        inset 6px 6px 16px rgba(255, 255, 255, 0.9);
+    animation: orbFloat 4.5s ease-in-out infinite;
+}}
 
-div[role="dialog"] [data-testid="stDialogHeader"] {
-    padding-bottom: 0.35rem;
-}
+.milo-hello-title {{
+    font-size: clamp(28px, 4.2vw, 36px);
+    font-weight: 700;
+    letter-spacing: -0.7px;
+    color: #9370DB;
+    margin: 0 0 4px 0;
+    line-height: 1.2;
+}}
 
-div[role="dialog"] [data-testid="stDialogHeader"] h2 {
-    font-family: 'Inter', sans-serif !important;
-    font-weight: 800 !important;
-    font-size: 1.12rem !important;
-    letter-spacing: 1.5px !important;
-    color: #ffffff !important;
-}
+.milo-hello-sub {{
+    font-size: clamp(20px, 3vw, 24px);
+    font-weight: 500;
+    color: #18181B;
+    margin: 0 0 14px 0;
+    letter-spacing: -0.4px;
+}}
 
-/* Workspace HUD Subheader + Telemetry Strip */
-.milo-hud-bar {
+/* ============================================================
+   FROSTED WHITE 2x2 ACTION CARDS
+   ============================================================ */
+.milo-grid-card {{
+    background: var(--glass-card);
+    border: 1.5px solid var(--border-soft);
+    border-radius: 24px;
+    padding: 18px 20px 14px 20px;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    box-shadow: 0 10px 28px rgba(139, 92, 246, 0.06);
+    transition: all 0.24s ease;
+    margin-bottom: 6px;
+}}
+
+.milo-grid-card:hover {{
+    background: var(--glass-card-hover);
+    transform: translateY(-2px);
+    box-shadow: 0 14px 32px rgba(139, 92, 246, 0.13);
+}}
+
+.milo-gc-header {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+}}
+
+.milo-gc-icon {{
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: #F5F3FF;
+    border: 1px solid rgba(139, 92, 246, 0.16);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+    color: #5B21B6;
+}}
+
+.milo-gc-arrow {{
+    font-size: 16px;
+    font-weight: 600;
+    color: #374151;
+}}
+
+.milo-gc-title {{
+    font-size: 15.5px;
+    font-weight: 700;
+    color: #18181B;
+    margin-bottom: 4px;
+}}
+
+.milo-gc-desc {{
+    font-size: 12.5px;
+    color: #6B7280;
+    line-height: 1.45;
+    min-height: 36px;
+}}
+
+/* ============================================================
+   BUTTONS (PILL & GLASS STYLING)
+   ============================================================ */
+.stButton > button {{
+    background: rgba(255, 255, 255, 0.90);
+    color: #18181B;
+    border: 1.5px solid #FFFFFF;
+    border-radius: 999px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 6px 18px rgba(139, 92, 246, 0.08);
+    transition: all 0.22s ease;
+}}
+
+.stButton > button:hover {{
+    background: #FFFFFF;
+    border-color: #8B5CF6;
+    color: #6D28D9;
+    transform: translateY(-1px);
+    box-shadow: 0 10px 24px rgba(139, 92, 246, 0.16);
+}}
+
+.stButton > button[kind="primary"] {{
+    background: linear-gradient(135deg, #8B5CF6, #7C3AED);
+    border: none;
+    color: #FFFFFF;
+    box-shadow: 0 10px 24px rgba(139, 92, 246, 0.28);
+}}
+
+.stButton > button[kind="primary"]:hover {{
+    filter: brightness(1.06);
+    color: #FFFFFF;
+}}
+
+/* ============================================================
+   TOP CONTEXT BAR & CONVERSATION STREAM
+   ============================================================ */
+.milo-context-bar {{
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 9px 14px;
-    margin-bottom: 8px;
-    background: linear-gradient(90deg, rgba(255, 48, 79, 0.09), rgba(0, 229, 255, 0.04), rgba(255, 255, 255, 0.02));
-    border: 1px solid var(--border);
-    border-radius: 12px;
-}
+    background: rgba(255, 255, 255, 0.80);
+    border: 1px solid #FFFFFF;
+    border-radius: 999px;
+    padding: 8px 18px;
+    margin-bottom: 14px;
+    backdrop-filter: blur(16px);
+    box-shadow: 0 8px 24px rgba(139, 92, 246, 0.06);
+}}
 
-.milo-hud-left {
+.milo-ctx-left {{
     display: flex;
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
-}
+}}
 
-.milo-mode-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(255, 48, 79, 0.16);
-    border: 1px solid rgba(255, 48, 79, 0.42);
-    color: #ff7a93;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 10.5px;
-    font-weight: 700;
-    letter-spacing: 1.6px;
-}
-
-.milo-doc-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(0, 229, 255, 0.09);
-    border: 1px solid rgba(0, 229, 255, 0.28);
-    color: #9beeff;
+.milo-ctx-mode {{
     font-size: 11.5px;
-    font-weight: 500;
-}
-
-.milo-telemetry-row {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 10px;
-    letter-spacing: 1.4px;
-    color: #888898;
-}
-
-.milo-telemetry-row span b {
-    color: #d5d5e2;
     font-weight: 700;
-}
-
-/* ============================================================
-   3D HOLOGRAPHIC RADAR HUD ARENA (CHAT VIEWPORT THEME)
-   ============================================================ */
-div[role="dialog"] div[data-testid="stVerticalBlockBorderWrapper"] {
-    position: relative;
-    overflow: hidden;
-    border-radius: 16px !important;
-    border: 1px solid rgba(255, 48, 79, 0.25) !important;
-    background-color: #06070c !important;
-    background-image:
-        radial-gradient(ellipse at 50% 52%, rgba(0, 229, 255, 0.11) 0%, rgba(255, 48, 79, 0.10) 36%, transparent 72%),
-        repeating-radial-gradient(circle at 50% 52%, rgba(0, 229, 255, 0.07) 0px, rgba(0, 229, 255, 0.07) 1px, transparent 1px, transparent 22px),
-        linear-gradient(rgba(255, 48, 79, 0.04) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(0, 229, 255, 0.035) 1px, transparent 1px) !important;
-    background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px !important;
-    box-shadow:
-        inset 0 0 60px rgba(0, 0, 0, 0.88),
-        inset 0 0 28px rgba(0, 229, 255, 0.06) !important;
-    padding: 14px 16px !important;
-}
-
-div[role="dialog"] div[data-testid="stVerticalBlockBorderWrapper"]::before {
-    content: "";
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    width: 310px;
-    height: 310px;
-    margin-top: -155px;
-    margin-left: -155px;
-    border-radius: 50%;
-    border: 1.5px dashed rgba(0, 229, 255, 0.26);
-    box-shadow:
-        0 0 40px rgba(0, 229, 255, 0.10),
-        inset 0 0 30px rgba(255, 48, 79, 0.12);
-    animation: radarOrbit 22s linear infinite;
-    pointer-events: none;
-    z-index: 0;
-}
-
-div[role="dialog"] div[data-testid="stVerticalBlockBorderWrapper"]::after {
-    content: "SCANNING // MILO NEURAL RADAR · HZ 234";
-    position: absolute;
-    bottom: 10px;
-    right: 16px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 9.5px;
-    font-weight: 700;
-    letter-spacing: 2.5px;
-    color: rgba(0, 229, 255, 0.24);
-    pointer-events: none;
-    white-space: nowrap;
-    z-index: 0;
-}
-
-div[role="dialog"] div[data-testid="stVerticalBlockBorderWrapper"] div[data-testid="stVerticalBlock"] {
-    display: flex !important;
-    flex-direction: column !important;
-    gap: 12px !important;
-    position: relative;
-    z-index: 1;
-}
-
-/* ============================================================
-   PURE CSS 3D HOLOGRAPHIC HERO CORE (ZERO SVG SANITIZATION RISK)
-   ============================================================ */
-.milo-empty-state {
-    position: relative;
-    text-align: center;
-    padding: 20px 20px 18px 20px;
-    margin: 2px 0;
-    border-radius: 18px;
-    background:
-        radial-gradient(ellipse at 50% 30%, rgba(0, 229, 255, 0.14), rgba(255, 48, 79, 0.08) 48%, transparent 78%),
-        rgba(10, 12, 18, 0.78);
-    border: 1px solid rgba(0, 229, 255, 0.24);
-    backdrop-filter: blur(10px);
-    animation: fadeSlideUp 0.45s ease both;
-}
-
-.milo-3d-stage {
-    position: relative;
-    width: 146px;
-    height: 146px;
-    margin: 0 auto 10px auto;
-    perspective: 750px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-
-.milo-3d-aura {
-    position: absolute;
-    width: 112px;
-    height: 112px;
-    border-radius: 50%;
-    background: radial-gradient(circle, rgba(0, 229, 255, 0.26) 0%, rgba(255, 48, 79, 0.14) 52%, transparent 75%);
-    filter: blur(8px);
-    animation: pulseGlow 3s ease-in-out infinite;
-}
-
-/* 3D Tilted Gyroscope Rings */
-.milo-3d-ring {
-    position: absolute;
-    border-radius: 50%;
-    transform-style: preserve-3d;
-}
-
-.milo-ring-outer {
-    width: 138px;
-    height: 138px;
-    border: 1.5px dashed rgba(0, 229, 255, 0.58);
-    box-shadow: 0 0 18px rgba(0, 229, 255, 0.22);
-    animation: gyro3dA 9s linear infinite;
-}
-
-.milo-ring-mid {
-    width: 112px;
-    height: 112px;
-    border: 2px solid transparent;
-    border-top-color: var(--red);
-    border-bottom-color: var(--pink);
-    border-left-color: rgba(255, 48, 79, 0.25);
-    box-shadow: 0 0 22px rgba(255, 48, 79, 0.35);
-    animation: gyro3dB 6.5s linear infinite;
-}
-
-.milo-ring-inner {
-    width: 84px;
-    height: 84px;
-    border: 1.5px solid transparent;
-    border-left-color: var(--cyan);
-    border-right-color: #ffffff;
-    box-shadow: inset 0 0 14px rgba(0, 229, 255, 0.3);
-    animation: gyro3dC 4.5s linear infinite;
-}
-
-/* 3D Horizontal Radar Disc */
-.milo-radar-disc {
-    position: absolute;
-    width: 132px;
-    height: 132px;
-    border-radius: 50%;
-    border: 1px solid rgba(0, 229, 255, 0.28);
-    background: conic-gradient(from 0deg, rgba(0, 229, 255, 0.32), rgba(255, 48, 79, 0.12) 45deg, transparent 120deg);
-    animation: radarDiscSpin 3.6s linear infinite;
-}
-
-/* 3D Glowing Core Orb + Equalizer Bars */
-.milo-core-orb {
-    position: relative;
-    z-index: 3;
-    width: 46px;
-    height: 46px;
-    border-radius: 50%;
-    background: radial-gradient(circle at 32% 30%, #ffffff 0%, #7ceeff 26%, #ff304f 72%, #5e0819 100%);
-    box-shadow:
-        0 0 24px rgba(0, 229, 255, 0.72),
-        0 0 42px rgba(255, 48, 79, 0.55),
-        inset 0 -6px 12px rgba(0, 0, 0, 0.65);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    animation: coreFloat 3.2s ease-in-out infinite;
-}
-
-.milo-core-bars {
-    display: flex;
-    align-items: center;
-    gap: 2.5px;
-    height: 16px;
-}
-
-.milo-core-bars span {
-    width: 2.5px;
-    border-radius: 99px;
-    background: #ffffff;
-    box-shadow: 0 0 6px #ffffff;
-    animation: coreWave 1s ease-in-out infinite;
-}
-
-.milo-core-bars span:nth-child(1) { height: 6px; animation-delay: 0.0s; }
-.milo-core-bars span:nth-child(2) { height: 13px; animation-delay: 0.15s; }
-.milo-core-bars span:nth-child(3) { height: 16px; animation-delay: 0.3s; }
-.milo-core-bars span:nth-child(4) { height: 11px; animation-delay: 0.45s; }
-.milo-core-bars span:nth-child(5) { height: 7px; animation-delay: 0.6s; }
-
-.milo-empty-tag {
-    display: inline-block;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 2.5px;
-    color: var(--cyan);
-    margin-bottom: 4px;
-}
-
-.milo-empty-title {
-    font-size: 19px;
-    font-weight: 800;
-    color: #ffffff;
-    letter-spacing: -0.3px;
-    margin-bottom: 5px;
-}
-
-.milo-empty-sub {
-    font-size: 13px;
-    color: var(--text-muted);
-    max-width: 460px;
-    margin: 0 auto;
-    line-height: 1.55;
-}
-
-/* ============================================================
-   WHATSAPP-STYLE CHAT BUBBLES (NO CLIPPING, CLEAN TAILS)
-   ============================================================ */
-div[data-testid="stChatMessage"] {
-    display: inline-flex !important;
-    align-items: flex-start !important;
-    width: fit-content !important;
-    min-width: 64px !important;
-    max-width: 78% !important;
-    height: auto !important;
-    min-height: unset !important;
-    overflow: visible !important;
-    padding: 11px 16px !important;
-    margin: 2px 0 !important;
-    box-sizing: border-box !important;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42) !important;
-    animation: fadeSlideUp 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
-div[data-testid="stChatMessage"] > div:first-child {
-    display: none !important;
-}
-
-div[data-testid="stChatMessageContent"] {
-    display: block !important;
-    width: auto !important;
-    height: auto !important;
-    min-height: unset !important;
-    overflow: visible !important;
-    padding: 0 !important;
-    margin: 0 !important;
-}
-
-div[data-testid="stChatMessageContent"] > div,
-div[data-testid="stChatMessageContent"] [data-testid="stMarkdownContainer"] {
-    display: block !important;
-    height: auto !important;
-    overflow: visible !important;
-    padding: 0 !important;
-    margin: 0 !important;
-}
-
-/* MILO (Assistant) Bubble — Left aligned */
-div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]),
-div[data-testid="stChatMessage"]:has([aria-label*="assistant"]) {
-    align-self: flex-start !important;
-    margin-right: auto !important;
-    margin-left: 0 !important;
-    background: linear-gradient(145deg, rgba(22, 26, 38, 0.95), rgba(14, 16, 24, 0.97)) !important;
-    border: 1px solid rgba(0, 229, 255, 0.22) !important;
-    border-left: 2.5px solid var(--cyan) !important;
-    border-radius: 18px 18px 18px 4px !important;
-    backdrop-filter: blur(8px);
-}
-
-/* User Bubble — Right aligned */
-div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]),
-div[data-testid="stChatMessage"]:has([aria-label*="user"]) {
-    align-self: flex-end !important;
-    margin-left: auto !important;
-    margin-right: 0 !important;
-    background: linear-gradient(135deg, #d81b42, #910e29) !important;
-    border: 1px solid rgba(255, 110, 138, 0.42) !important;
-    box-shadow: 0 6px 22px rgba(255, 48, 79, 0.28) !important;
-    border-radius: 18px 18px 4px 18px !important;
-}
-
-div[data-testid="stChatMessage"] p {
-    font-size: 14.5px !important;
-    line-height: 1.55 !important;
-    color: #ffffff !important;
-    margin: 0 !important;
-    padding: 0 !important;
-    white-space: pre-wrap !important;
-    word-break: break-word !important;
-}
-
-div[data-testid="stChatMessage"] p + p {
-    margin-top: 8px !important;
-}
-
-div[data-testid="stChatMessage"] code {
-    background: rgba(0, 0, 0, 0.48) !important;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 6px;
-    padding: 2px 6px;
-    font-family: 'JetBrains Mono', monospace;
-    font-size: 12.5px;
-}
-
-/* ============================================================
-   WHATSAPP-STYLE PILL INPUT COMPOSER
-   ============================================================ */
-div[data-testid="stChatInput"] {
-    background: transparent !important;
-    border: none !important;
-    padding-top: 6px !important;
-}
-
-div[data-testid="stChatInput"] > div {
-    background: #161620 !important;
-    border: 1px solid rgba(255, 255, 255, 0.12) !important;
-    border-radius: 999px !important;
-    padding: 2px 6px 2px 14px !important;
-    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.45) !important;
-    transition: border-color 0.2s ease, box-shadow 0.2s ease !important;
-}
-
-div[data-testid="stChatInput"] > div:focus-within {
-    border-color: var(--red) !important;
-    box-shadow: 0 0 0 3px rgba(255, 48, 79, 0.16), 0 10px 30px rgba(0, 0, 0, 0.55) !important;
-}
-
-div[data-testid="stChatInput"] textarea {
-    background: transparent !important;
-    color: #ffffff !important;
-    border: none !important;
-    font-size: 14px !important;
-    line-height: 1.45 !important;
-    padding: 10px 8px !important;
-}
-
-div[data-testid="stChatInput"] textarea::placeholder {
-    color: #7d7d8c !important;
-}
-
-div[data-testid="stChatInput"] button {
-    background: linear-gradient(135deg, var(--red), var(--crimson-deep)) !important;
-    color: #ffffff !important;
-    border-radius: 50% !important;
-    width: 36px !important;
-    height: 36px !important;
-    border: none !important;
-    transition: transform 0.18s ease, box-shadow 0.18s ease !important;
-}
-
-div[data-testid="stChatInput"] button:hover {
-    transform: scale(1.06);
-    box-shadow: 0 0 16px rgba(255, 48, 79, 0.55) !important;
-}
-
-/* Custom Scrollbar */
-::-webkit-scrollbar {
-    width: 5px;
-    height: 5px;
-}
-
-::-webkit-scrollbar-track {
-    background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.14);
+    padding: 4px 12px;
     border-radius: 999px;
-}
+    background: #F3E8FF;
+    color: #6D28D9;
+}}
 
-::-webkit-scrollbar-thumb:hover {
-    background: rgba(255, 48, 79, 0.5);
-}
+.milo-ctx-doc {{
+    font-size: 12px;
+    font-weight: 600;
+    color: #0369A1;
+    background: #E0F2FE;
+    padding: 3px 11px;
+    border-radius: 999px;
+}}
+
+div[data-testid="stChatMessage"] {{
+    background: rgba(255, 255, 255, 0.84) !important;
+    border: 1.5px solid #FFFFFF !important;
+    border-radius: 22px !important;
+    padding: 14px 18px !important;
+    margin-bottom: 12px !important;
+    backdrop-filter: blur(16px);
+    box-shadow: 0 8px 24px rgba(139, 92, 246, 0.06);
+    animation: fadeSlideUp 0.3s ease both;
+}}
+
+div[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]),
+div[data-testid="stChatMessage"]:has([aria-label*="user"]) {{
+    background: linear-gradient(135deg, rgba(237, 233, 254, 0.94), rgba(252, 231, 243, 0.9)) !important;
+    border: 1.5px solid #FFFFFF !important;
+}}
+
+div[data-testid="stChatMessage"] p,
+div[data-testid="stChatMessage"] li {{
+    color: #18181B !important;
+    font-size: 15px !important;
+    line-height: 1.65 !important;
+}}
+
+div[data-testid="stChatMessage"] pre {{
+    background: #F8FAFC !important;
+    border: 1px solid #E2E8F0 !important;
+    border-radius: 14px !important;
+}}
 
 /* ============================================================
-   KEYFRAMES & 3D ANIMATIONS
+   SINGLE UNIFIED WHITE PILL COMPOSER (MATCHING REFERENCE)
+   [ + | Ask Milo anything... | Voice/Text Toggle | Mic | Blue Orb ]
    ============================================================ */
-@keyframes bgSpinCW {
-    0% { transform: translate(-50%, -50%) rotate(0deg); }
-    100% { transform: translate(-50%, -50%) rotate(360deg); }
-}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) {{
+    background: #FFFFFF !important;
+    border: 1px solid rgba(226, 232, 240, 0.95) !important;
+    border-radius: 999px !important;
+    padding: 5px 7px 5px 8px !important;
+    box-shadow: 0 8px 28px rgba(139, 92, 246, 0.11), 0 2px 6px rgba(0, 0, 0, 0.04) !important;
+    align-items: center !important;
+    gap: 4px !important;
+    margin-top: 8px !important;
+}}
 
-@keyframes bgSpinCCW {
-    0% { transform: translate(-50%, -50%) rotate(360deg); }
-    100% { transform: translate(-50%, -50%) rotate(0deg); }
-}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) > div[data-testid="column"] {{
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+}}
 
-@keyframes bgSweep {
-    0% { transform: translate(-50%, -50%) rotate(0deg); }
-    100% { transform: translate(-50%, -50%) rotate(360deg); }
-}
+/* Strip outer border/shadow from stChatInput so it merges seamlessly into the white pill */
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) div[data-testid="stChatInput"] {{
+    background: transparent !important;
+    padding: 0 !important;
+}}
 
-@keyframes bgRadarPulse {
-    0% {
-        transform: translate(-50%, -50%) scale(0.35);
-        opacity: 0.85;
-    }
-    100% {
-        transform: translate(-50%, -50%) scale(3.8);
-        opacity: 0;
-    }
-}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) div[data-testid="stChatInput"] > div {{
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding-left: 2px !important;
+    min-height: 40px !important;
+}}
 
-@keyframes nodeBlink {
-    0%, 100% { transform: scale(1); opacity: 0.9; }
-    50% { transform: scale(1.7); opacity: 0.3; }
-}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) div[data-testid="stChatInput"] textarea {{
+    color: #18181B !important;
+    font-size: 15px !important;
+    padding-top: 8px !important;
+}}
 
-@keyframes entrance {
-    from { opacity: 0; transform: translateY(22px); }
-    to { opacity: 1; transform: translateY(0); }
-}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) div[data-testid="stChatInput"] textarea::placeholder {{
+    color: #9CA3AF !important;
+}}
 
-@keyframes modalReveal {
-    from { opacity: 0; transform: translateY(14px) scale(0.985); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
-}
+/* Subtle send arrow inside chat input */
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) div[data-testid="stChatInput"] button {{
+    background: #F3F4F6 !important;
+    color: #4B5563 !important;
+    border-radius: 50% !important;
+    width: 34px !important;
+    height: 34px !important;
+}}
 
-@keyframes fadeSlideUp {
-    from { opacity: 0; transform: translateY(8px); }
-    to { opacity: 1; transform: translateY(0); }
-}
+/* Icon & pill buttons inside the unified composer bar */
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) .stButton > button {{
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    color: #374151 !important;
+    border-radius: 999px !important;
+    padding: 6px 10px !important;
+    min-height: 38px !important;
+    font-size: 14px !important;
+    font-weight: 500 !important;
+}}
 
-@keyframes pulseGlow {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50% { opacity: 0.65; transform: scale(0.92); }
-}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) .stButton > button:hover {{
+    background: #F3F4F6 !important;
+    color: #18181B !important;
+    transform: none !important;
+}}
 
-@keyframes radarOrbit {
-    0% { transform: perspective(520px) rotateX(58deg) rotateZ(0deg); }
-    100% { transform: perspective(520px) rotateX(58deg) rotateZ(360deg); }
-}
+/* Blue circular Voice Waveform button on far right (matching reference) */
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) .stButton > button[kind="primary"] {{
+    background: #2563EB !important;
+    color: #FFFFFF !important;
+    width: 40px !important;
+    height: 40px !important;
+    min-width: 40px !important;
+    padding: 0 !important;
+    border-radius: 50% !important;
+    box-shadow: 0 4px 12px rgba(37, 99, 235, 0.32) !important;
+    font-size: 16px !important;
+}}
 
-@keyframes radarDiscSpin {
-    0% { transform: rotateX(64deg) rotateZ(0deg); }
-    100% { transform: rotateX(64deg) rotateZ(360deg); }
-}
+div[data-testid="stHorizontalBlock"]:has(div[data-testid="stChatInput"]) .stButton > button[kind="primary"]:hover {{
+    background: #1D4ED8 !important;
+}}
 
-@keyframes gyro3dA {
-    0% { transform: rotateX(62deg) rotateY(16deg) rotateZ(0deg); }
-    100% { transform: rotateX(62deg) rotateY(16deg) rotateZ(360deg); }
-}
+[data-testid="stFileUploader"] {{
+    background: rgba(255, 255, 255, 0.78);
+    border: 1.5px dashed #C4B5FD;
+    border-radius: 20px;
+    padding: 10px 14px;
+}}
 
-@keyframes gyro3dB {
-    0% { transform: rotateX(-55deg) rotateY(32deg) rotateZ(360deg); }
-    100% { transform: rotateX(-55deg) rotateY(32deg) rotateZ(0deg); }
-}
+@keyframes orbFloat {{
+    0%, 100% {{ transform: translateY(0px); }}
+    50% {{ transform: translateY(-7px); }}
+}}
 
-@keyframes gyro3dC {
-    0% { transform: rotateX(28deg) rotateY(-64deg) rotateZ(0deg); }
-    100% { transform: rotateX(28deg) rotateY(-64deg) rotateZ(360deg); }
-}
-
-@keyframes coreFloat {
-    0%, 100% { transform: translateY(0px) scale(1); }
-    50% { transform: translateY(-4px) scale(1.06); }
-}
-
-@keyframes coreWave {
-    0%, 100% { transform: scaleY(0.45); opacity: 0.78; }
-    50% { transform: scaleY(1.15); opacity: 1; }
-}
-
-@media (max-width: 768px) {
-    .main .block-container {
-        padding: 1.75rem 1rem;
-    }
-
-    .milo-title {
-        font-size: 74px;
-        letter-spacing: -4px;
-    }
-
-    .milo-subtitle {
-        font-size: 14.5px;
-    }
-
-    div[data-testid="stDialog"] > div[role="dialog"] {
-        padding: 1.1rem 1rem !important;
-        width: 97vw !important;
-        border-radius: 16px !important;
-    }
-
-    div[data-testid="stChatMessage"] {
-        max-width: 86% !important;
-    }
-
-    .milo-telemetry-row, .milo-hud-corner {
-        display: none;
-    }
-}
+@keyframes fadeSlideUp {{
+    from {{ opacity: 0; transform: translateY(12px); }}
+    to {{ opacity: 1; transform: translateY(0); }}
+}}
 </style>
 """)
 
 
 # ============================================================
-# FULL-SCREEN HOLOGRAPHIC RADAR BACKGROUND
+# 4. INTERACTIVE EXPRESSIVE ROBOT (SCREEN 1) & VOICE ENGINE
 # ============================================================
 
-st.html("""
-<div class="milo-radar-bg">
-    <div class="milo-bg-crosshair-h"></div>
-    <div class="milo-bg-crosshair-v"></div>
-    <div class="milo-bg-stage">
-        <div class="milo-bg-sweep"></div>
-        <div class="milo-bg-pulse"></div>
-        <div class="milo-bg-pulse-red"></div>
-        <div class="milo-bg-ring milo-bg-ring-1"></div>
-        <div class="milo-bg-ring milo-bg-ring-2"></div>
-        <div class="milo-bg-ring milo-bg-ring-3"></div>
-        <div class="milo-bg-ring milo-bg-ring-4"></div>
-        <div class="milo-bg-ring milo-bg-ring-5"></div>
-        <div class="milo-bg-node milo-node-cyan-1"></div>
-        <div class="milo-bg-node milo-node-cyan-2"></div>
-        <div class="milo-bg-node milo-node-red-1"></div>
-        <div class="milo-bg-node milo-node-red-2"></div>
-    </div>
-    <div class="milo-overlay"></div>
-</div>
-<div class="milo-hud-corner milo-corner-tr">RADAR GRID // 360° ACTIVE</div>
-<div class="milo-hud-corner milo-corner-bl">SECTOR 01 · NEURAL FIELD</div>
-<div class="milo-hud-corner milo-corner-br">SCAN HZ · 234.8</div>
-""")
-
-
-# ============================================================
-# PERSISTENT HTML5 AUDIO ENGINE (18s AUTO-STOP + SMOOTH FADE)
-# ============================================================
-
-def render_persistent_music_controller():
-    music_src = get_music_source(str(MUSIC_PATH))
-
-    if not music_src:
-        st.warning(
-            f"Background music not found: `{MUSIC_PATH}`. "
-            "Place `milo_music.mp3` inside `static/` to enable audio."
-        )
-        return
+def render_expressive_onboarding_robot():
+    """Renders Screen 1 'Meet Milo' with animated expressions — speaks ONLY when user taps button."""
+    voice_enabled_js = "true" if st.session_state.voice_enabled else "false"
+    lang_js = json.dumps(st.session_state.voice_lang)
+    rate_js = float(st.session_state.voice_rate)
 
     components.html(
         f"""
@@ -1143,565 +701,1363 @@ def render_persistent_music_controller():
         <html>
         <head>
         <style>
-            @import url('https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@600;700&display=swap');
+            @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
             * {{ box-sizing: border-box; margin: 0; padding: 0; }}
             body {{
                 background: transparent;
-                font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-                color: #f5f5f7;
-                overflow: hidden;
-            }}
-            .audio-deck {{
-                background: linear-gradient(145deg, rgba(255, 48, 79, 0.11), rgba(14, 14, 21, 0.95));
-                border: 1px solid rgba(255, 48, 79, 0.36);
-                border-radius: 14px;
-                padding: 11px 12px;
-                box-shadow: 0 8px 26px rgba(0, 0, 0, 0.4);
-            }}
-            .header-row {{
+                font-family: 'Plus Jakarta Sans', sans-serif;
+                color: #18181B;
                 display: flex;
-                align-items: center;
-                justify-content: space-between;
-                gap: 8px;
-                margin-bottom: 9px;
+                justify-content: center;
+                padding: 4px 0 8px 0;
             }}
-            .track-info {{
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                min-width: 0;
-            }}
-            .eq {{
-                display: flex;
-                align-items: flex-end;
-                gap: 2.5px;
-                height: 14px;
-                flex-shrink: 0;
-            }}
-            .eq span {{
-                width: 2.5px;
-                height: 4px;
-                background: #ff304f;
-                border-radius: 99px;
-                transition: height 0.2s ease;
-            }}
-            .is-playing .eq span {{
-                animation: eqBounce 0.85s infinite ease-in-out;
-            }}
-            .is-playing .eq span:nth-child(2) {{ animation-delay: 0.18s; }}
-            .is-playing .eq span:nth-child(3) {{ animation-delay: 0.36s; }}
-            .is-playing .eq span:nth-child(4) {{ animation-delay: 0.52s; }}
-            @keyframes eqBounce {{
-                0%, 100% {{ height: 4px; opacity: 0.6; }}
-                50% {{ height: 14px; opacity: 1; }}
-            }}
-            .track-name {{
-                font-size: 11.5px;
-                font-weight: 700;
-                color: #f4f4fa;
-                white-space: nowrap;
-                overflow: hidden;
-                text-overflow: ellipsis;
-            }}
-            .status-pill {{
-                font-family: 'JetBrains Mono', monospace;
-                font-size: 9.5px;
-                font-weight: 700;
-                letter-spacing: 1px;
-                color: #ff7a93;
-                background: rgba(255, 48, 79, 0.16);
-                border: 1px solid rgba(255, 48, 79, 0.34);
-                padding: 2px 7px;
-                border-radius: 999px;
-                flex-shrink: 0;
-            }}
-            .is-playing .status-pill {{
-                color: #62e6a4;
-                background: rgba(98, 230, 164, 0.12);
-                border-color: rgba(98, 230, 164, 0.35);
-            }}
-            #enableBanner {{
-                display: none;
-                margin-bottom: 8px;
-            }}
-            #enableSoundBtn {{
+            .milo-onboard-card {{
+                background: linear-gradient(165deg, rgba(235, 222, 252, 0.88) 0%, rgba(255, 255, 255, 0.85) 52%, rgba(253, 236, 224, 0.88) 100%);
+                border: 1.5px solid rgba(255, 255, 255, 0.96);
+                border-radius: 36px;
+                padding: 32px 30px 26px 30px;
+                box-shadow: 0 24px 55px rgba(139, 92, 246, 0.14);
                 width: 100%;
-                padding: 9px 12px;
-                border-radius: 10px;
-                border: 1px solid rgba(255, 122, 147, 0.65);
-                background: linear-gradient(115deg, #ff304f, #b81131);
-                color: #ffffff;
-                font-size: 12px;
-                font-weight: 800;
-                letter-spacing: 0.5px;
-                cursor: pointer;
-                box-shadow: 0 0 20px rgba(255, 48, 79, 0.42);
-                animation: pulseBtn 2s infinite ease-in-out;
+                max-width: 450px;
+                position: relative;
             }}
-            #enableSoundBtn:hover {{
-                filter: brightness(1.08);
+            .title-row {{
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                font-size: 33px;
+                font-weight: 700;
+                letter-spacing: -0.8px;
+                color: #18181B;
+                line-height: 1.15;
             }}
-            @keyframes pulseBtn {{
-                0%, 100% {{ box-shadow: 0 0 14px rgba(255, 48, 79, 0.35); }}
-                50% {{ box-shadow: 0 0 26px rgba(255, 48, 79, 0.7); }}
-            }}
-            .controls {{
-                display: grid;
-                grid-template-columns: 1fr 1fr;
-                gap: 7px;
-            }}
-            .ctrl-btn {{
+            .ai-visor-pill {{
                 display: inline-flex;
                 align-items: center;
                 justify-content: center;
-                gap: 5px;
-                padding: 7px 10px;
-                border-radius: 9px;
-                font-size: 11.5px;
+                background: #18181B;
+                color: #FFFFFF;
+                font-size: 12.5px;
                 font-weight: 700;
+                padding: 5px 14px;
+                border-radius: 999px;
+                box-shadow: 0 4px 12px rgba(24, 24, 27, 0.2), inset 0 0 8px rgba(217, 70, 239, 0.5);
+                border: 2px solid rgba(255, 255, 255, 0.9);
+            }}
+            .subtitle {{
+                font-size: 27px;
+                font-weight: 500;
+                letter-spacing: -0.5px;
+                color: #1F2937;
+                margin-top: 4px;
+                margin-bottom: 16px;
+            }}
+            .speech-bubble {{
+                background: rgba(255, 255, 255, 0.95);
+                border: 1px solid #FFFFFF;
+                border-radius: 20px 20px 20px 6px;
+                padding: 12px 18px;
+                font-size: 13.5px;
+                font-weight: 600;
+                color: #374151;
+                width: fit-content;
+                max-width: 250px;
+                margin-left: auto;
+                margin-right: 6px;
+                box-shadow: 0 10px 24px rgba(139, 92, 246, 0.1);
+                transition: all 0.25s ease;
+            }}
+            .speech-dot {{
+                width: 10px;
+                height: 10px;
+                border-radius: 50%;
+                background: rgba(255, 255, 255, 0.95);
+                margin: 5px 125px 6px auto;
+            }}
+
+            .bot-stage {{
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                padding: 6px 0 12px 0;
                 cursor: pointer;
+                user-select: none;
+                animation: botFloat 3.6s ease-in-out infinite;
+            }}
+            .bot-head {{
+                width: 148px;
+                height: 104px;
+                border-radius: 38px;
+                background: linear-gradient(160deg, #FFFFFF 15%, #E5E7EB 75%, #CBD5E1 100%);
+                box-shadow:
+                    0 18px 34px rgba(107, 114, 128, 0.18),
+                    inset 0 4px 10px #FFFFFF,
+                    inset 0 -6px 12px rgba(148, 163, 184, 0.35);
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                position: relative;
+                z-index: 2;
+                animation: headTilt 5s ease-in-out infinite;
+            }}
+            .bot-head::before, .bot-head::after {{
+                content: "";
+                position: absolute;
+                width: 12px;
+                height: 36px;
+                background: linear-gradient(180deg, #F3F4F6, #CBD5E1);
+                border-radius: 10px;
+            }}
+            .bot-head::before {{ left: -8px; }}
+            .bot-head::after {{ right: -8px; }}
+
+            .bot-visor {{
+                width: 118px;
+                height: 76px;
+                border-radius: 26px;
+                background: radial-gradient(circle at 50% 35%, #272038 0%, #0F0C18 100%);
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 8px;
+                box-shadow: inset 0 2px 8px rgba(255, 255, 255, 0.15);
+                position: relative;
+            }}
+            .cheeks {{
+                position: absolute;
+                width: 92px;
+                display: flex;
+                justify-content: space-between;
+                top: 43px;
+                opacity: 0.75;
+            }}
+            .cheek {{
+                width: 12px;
+                height: 6px;
+                border-radius: 50%;
+                background: #F472B6;
+                filter: blur(2px);
+            }}
+            .bot-eyes {{
+                display: flex;
+                gap: 28px;
+                align-items: center;
+                height: 16px;
+            }}
+            .bot-eye {{
+                width: 20px;
+                height: 11px;
+                border-top: 4px solid #E879F9;
+                border-radius: 50% 50% 0 0;
+                box-shadow: 0 -4px 14px #E879F9, 0 0 18px #D946EF;
                 transition: all 0.2s ease;
+                animation: eyeBlink 4.2s infinite;
             }}
-            #playPauseBtn {{
-                background: rgba(255, 48, 79, 0.2);
-                color: #ffffff;
-                border: 1px solid rgba(255, 48, 79, 0.45);
+            .bot-stage.winking .bot-eye.right {{
+                height: 3px;
+                border-top: 3px solid #F0ABFC;
+                border-radius: 4px;
+                transform: translateY(3px);
+                animation: none;
             }}
-            #playPauseBtn:hover {{
-                background: linear-gradient(120deg, #ff304f, #b81131);
-                box-shadow: 0 0 14px rgba(255, 48, 79, 0.45);
+            .bot-smile {{
+                width: 18px;
+                height: 9px;
+                background: #F472B6;
+                border-radius: 0 0 14px 14px;
+                box-shadow: 0 0 12px #F472B6;
+                transition: all 0.15s ease;
             }}
-            #muteBtn {{
-                background: rgba(255, 255, 255, 0.05);
-                color: #d5d5e2;
-                border: 1px solid rgba(255, 255, 255, 0.12);
+            .bot-stage.talking .bot-smile {{
+                animation: mouthTalk 0.28s ease-in-out infinite alternate;
             }}
-            #muteBtn:hover {{
-                background: rgba(255, 48, 79, 0.14);
-                border-color: rgba(255, 48, 79, 0.4);
-                color: #ffffff;
+            .bot-torso-wrap {{
+                display: flex;
+                align-items: flex-start;
+                justify-content: center;
+                gap: 6px;
+                margin-top: -6px;
+            }}
+            .bot-arm {{
+                width: 24px;
+                height: 62px;
+                border-radius: 16px;
+                background: linear-gradient(160deg, #FFFFFF 20%, #D1D5DB 100%);
+                box-shadow: 0 10px 20px rgba(107, 114, 128, 0.15);
+                margin-top: 10px;
+                transform-origin: top center;
+            }}
+            .bot-arm.left {{ transform: rotate(18deg); }}
+            .bot-arm.right {{
+                transform: rotate(-18deg);
+                animation: waveHello 2.6s ease-in-out infinite;
+            }}
+            .bot-body {{
+                width: 96px;
+                height: 84px;
+                border-radius: 26px 26px 46px 46px;
+                background: linear-gradient(165deg, #FFFFFF 15%, #E2E8F0 78%, #CBD5E1 100%);
+                box-shadow:
+                    0 20px 30px rgba(107, 114, 128, 0.18),
+                    inset 0 -6px 12px rgba(148, 163, 184, 0.3);
+            }}
+            .bot-shadow {{
+                width: 90px;
+                height: 14px;
+                border-radius: 50%;
+                background: radial-gradient(circle, rgba(139, 92, 246, 0.25) 0%, transparent 72%);
+                margin-top: 10px;
+            }}
+            .hi-btn-row {{
+                display: flex;
+                justify-content: center;
+                margin-top: 10px;
+            }}
+            .hi-pill {{
+                background: rgba(255, 255, 255, 0.92);
+                border: 1px solid #FFFFFF;
+                border-radius: 999px;
+                padding: 7px 16px;
+                font-size: 12.5px;
+                font-weight: 700;
+                color: #7C3AED;
+                cursor: pointer;
+                box-shadow: 0 6px 16px rgba(139, 92, 246, 0.12);
+                transition: transform 0.18s ease;
+            }}
+            .hi-pill:hover {{
+                transform: scale(1.04);
+                background: #FFFFFF;
+            }}
+
+            @keyframes botFloat {{
+                0%, 100% {{ transform: translateY(0px); }}
+                50% {{ transform: translateY(-7px); }}
+            }}
+            @keyframes headTilt {{
+                0%, 100% {{ transform: rotate(0deg); }}
+                25% {{ transform: rotate(-3deg); }}
+                75% {{ transform: rotate(3deg); }}
+            }}
+            @keyframes eyeBlink {{
+                0%, 46%, 50%, 96%, 100% {{ transform: scaleY(1); }}
+                48%, 98% {{ transform: scaleY(0.15); }}
+            }}
+            @keyframes waveHello {{
+                0%, 100% {{ transform: rotate(-18deg); }}
+                20% {{ transform: rotate(-125deg); }}
+                30% {{ transform: rotate(-100deg); }}
+                40% {{ transform: rotate(-130deg); }}
+                50% {{ transform: rotate(-105deg); }}
+                65% {{ transform: rotate(-18deg); }}
+            }}
+            @keyframes mouthTalk {{
+                0% {{ height: 6px; width: 15px; border-radius: 0 0 12px 12px; }}
+                100% {{ height: 14px; width: 20px; border-radius: 50%; }}
             }}
         </style>
         </head>
         <body>
-        <div id="deck" class="audio-deck">
-            <div class="header-row">
-                <div class="track-info">
-                    <div class="eq"><span></span><span></span><span></span><span></span></div>
-                    <div class="track-name" title="milo_music.mp3 (18s Intro)">milo_music.mp3</div>
+        <div class="milo-onboard-card">
+            <div class="title-row">
+                <span>Meet Milo</span>
+                <span class="ai-visor-pill">AI</span>
+            </div>
+            <div class="subtitle">Your Smart AI Assistant</div>
+
+            <div id="speechBubble" class="speech-bubble">
+                👋 Hi there! I'm Milo.<br>Ready to help you today!
+            </div>
+            <div class="speech-dot"></div>
+
+            <div id="botStage" class="bot-stage" title="Tap Milo to hear greeting">
+                <div class="bot-head">
+                    <div class="bot-visor">
+                        <div class="cheeks">
+                            <div class="cheek"></div>
+                            <div class="cheek"></div>
+                        </div>
+                        <div class="bot-eyes">
+                            <div class="bot-eye left"></div>
+                            <div class="bot-eye right"></div>
+                        </div>
+                        <div class="bot-smile"></div>
+                    </div>
                 </div>
-                <span id="statusBadge" class="status-pill">STANDBY</span>
+                <div class="bot-torso-wrap">
+                    <div class="bot-arm left"></div>
+                    <div class="bot-body"></div>
+                    <div class="bot-arm right"></div>
+                </div>
+                <div class="bot-shadow"></div>
             </div>
 
-            <div id="enableBanner">
-                <button id="enableSoundBtn" type="button">🔊 Enable MILO Sound</button>
-            </div>
-
-            <div class="controls">
-                <button id="playPauseBtn" class="ctrl-btn" type="button">▶ Play</button>
-                <button id="muteBtn" class="ctrl-btn" type="button">🔊 Mute</button>
+            <div class="hi-btn-row">
+                <button type="button" id="sayHiBtn" class="hi-pill">🔊 Tap to Hear Milo Say Hi</button>
             </div>
         </div>
 
         <script>
-            const musicSrc = {repr(music_src)};
-            const parentDoc = window.parent.document;
-            const parentWin = window.parent;
-            const MAX_PLAY_MS = 18000;
+            const botStage = document.getElementById("botStage");
+            const speechBubble = document.getElementById("speechBubble");
+            const sayHiBtn = document.getElementById("sayHiBtn");
+            const voiceEnabled = {voice_enabled_js};
+            const voiceLang = {lang_js};
+            const voiceRate = {rate_js};
 
-            const deck = document.getElementById("deck");
-            const enableBanner = document.getElementById("enableBanner");
-            const enableSoundBtn = document.getElementById("enableSoundBtn");
-            const playPauseBtn = document.getElementById("playPauseBtn");
-            const muteBtn = document.getElementById("muteBtn");
-            const statusBadge = document.getElementById("statusBadge");
+            const greetings = [
+                "👋 Hi there! I'm Milo, your smart AI assistant. How can I help you today?",
+                "✨ Hello! Ready to brainstorm, summarize, or chat whenever you are!",
+                "😊 Hey! Tap Get Started below and ask me anything!"
+            ];
+            let greetIdx = 0;
 
-            let audio = parentDoc.getElementById("milo-persistent-audio");
-            if (!audio) {{
-                audio = parentDoc.createElement("audio");
-                audio.id = "milo-persistent-audio";
-                audio.src = musicSrc;
-                audio.loop = false;
-                audio.preload = "auto";
-                audio.volume = 0.45;
-                audio.style.display = "none";
-                parentDoc.body.appendChild(audio);
-            }}
+            function performGreeting(speakOut) {{
+                const line = greetings[greetIdx % greetings.length];
+                greetIdx++;
+                speechBubble.textContent = line;
+                botStage.classList.add("winking", "talking");
 
-            function clearStopTimers() {{
-                if (parentWin.__miloStopTimer) {{
-                    clearTimeout(parentWin.__miloStopTimer);
-                    parentWin.__miloStopTimer = null;
-                }}
-                if (parentWin.__miloFadeInterval) {{
-                    clearInterval(parentWin.__miloFadeInterval);
-                    parentWin.__miloFadeInterval = null;
-                }}
-            }}
-
-            function scheduleAutoOff() {{
-                clearStopTimers();
-                audio.volume = 0.45;
-
-                parentWin.__miloStopTimer = setTimeout(() => {{
-                    parentWin.__miloFadeInterval = setInterval(() => {{
-                        if (audio.volume > 0.05) {{
-                            audio.volume = Math.max(0, audio.volume - 0.05);
-                        }} else {{
-                            clearStopTimers();
-                            audio.pause();
-                            audio.currentTime = 0;
-                            audio.volume = 0.45;
-                            parentWin.__miloUserPaused = true;
-                            parentWin.__miloAutoStopped = true;
-                            updateUI();
-                        }}
-                    }}, 150);
-                }}, MAX_PLAY_MS - 1500);
-            }}
-
-            function updateUI() {{
-                const isPlaying = !audio.paused && !audio.ended;
-                const isMuted = audio.muted;
-
-                if (isPlaying) {{
-                    deck.classList.add("is-playing");
-                    playPauseBtn.textContent = "⏸ Pause";
-                    statusBadge.textContent = isMuted ? "MUTED" : "18S LIVE";
-                    enableBanner.style.display = "none";
+                if (speakOut && voiceEnabled && ("speechSynthesis" in window)) {{
+                    window.speechSynthesis.cancel();
+                    const cleanLine = line.replace(/[👋✨😊]/g, "").trim();
+                    const utter = new SpeechSynthesisUtterance(cleanLine);
+                    utter.lang = voiceLang;
+                    utter.rate = voiceRate;
+                    utter.onend = () => {{
+                        botStage.classList.remove("talking", "winking");
+                    }};
+                    utter.onerror = () => {{
+                        botStage.classList.remove("talking", "winking");
+                    }};
+                    window.speechSynthesis.speak(utter);
                 }} else {{
-                    deck.classList.remove("is-playing");
-                    playPauseBtn.textContent = "▶ Play";
-                    if (parentWin.__miloAutoStopped) {{
-                        statusBadge.textContent = "AUTO OFF";
-                    }} else {{
-                        statusBadge.textContent = parentWin.__miloUserPaused ? "PAUSED" : "BLOCKED";
-                    }}
-                }}
-
-                muteBtn.textContent = isMuted ? "🔇 Unmute" : "🔊 Mute";
-            }}
-
-            function attemptAutoplay() {{
-                if (parentWin.__miloUserPaused || parentWin.__miloAutoStopped) {{
-                    updateUI();
-                    return;
-                }}
-
-                if (!audio.paused) {{
-                    updateUI();
-                    return;
-                }}
-
-                const playPromise = audio.play();
-                if (playPromise !== undefined) {{
-                    playPromise
-                        .then(() => {{
-                            enableBanner.style.display = "none";
-                            scheduleAutoOff();
-                            updateUI();
-                        }})
-                        .catch(() => {{
-                            enableBanner.style.display = "block";
-                            updateUI();
-                        }});
+                    setTimeout(() => {{
+                        botStage.classList.remove("talking", "winking");
+                    }}, 1800);
                 }}
             }}
 
-            function enableAndPlay() {{
-                parentWin.__miloUserPaused = false;
-                parentWin.__miloAutoStopped = false;
-                audio.muted = false;
-                audio.currentTime = 0;
-                audio.play()
-                    .then(() => {{
-                        enableBanner.style.display = "none";
-                        scheduleAutoOff();
-                        updateUI();
-                    }})
-                    .catch(updateUI);
-            }}
-
-            enableSoundBtn.addEventListener("click", enableAndPlay);
-
-            playPauseBtn.addEventListener("click", () => {{
-                if (audio.paused) {{
-                    parentWin.__miloUserPaused = false;
-                    parentWin.__miloAutoStopped = false;
-                    if (audio.currentTime >= 17.5 || audio.ended) {{
-                        audio.currentTime = 0;
-                    }}
-                    audio.play().then(() => {{
-                        scheduleAutoOff();
-                        updateUI();
-                    }}).catch(updateUI);
-                }} else {{
-                    clearStopTimers();
-                    parentWin.__miloUserPaused = true;
-                    audio.pause();
-                    updateUI();
-                }}
-            }});
-
-            muteBtn.addEventListener("click", () => {{
-                audio.muted = !audio.muted;
-                updateUI();
-            }});
-
-            audio.addEventListener("ended", () => {{
-                clearStopTimers();
-                parentWin.__miloAutoStopped = true;
-                parentWin.__miloUserPaused = true;
-                updateUI();
-            }});
-            audio.addEventListener("play", updateUI);
-            audio.addEventListener("pause", updateUI);
-            audio.addEventListener("volumechange", updateUI);
-
-            if (!parentWin.__miloGestureHooked) {{
-                parentWin.__miloGestureHooked = true;
-                parentDoc.addEventListener("pointerdown", () => {{
-                    if (audio.paused && !parentWin.__miloUserPaused && !parentWin.__miloAutoStopped) {{
-                        audio.play().then(() => {{
-                            scheduleAutoOff();
-                            updateUI();
-                        }}).catch(() => {{}});
-                    }}
-                }}, {{ once: true }});
-            }}
-
-            attemptAutoplay();
+            botStage.onclick = () => performGreeting(true);
+            sayHiBtn.onclick = () => performGreeting(true);
         </script>
         </body>
         </html>
         """,
-        height=124,
+        height=450,
+    )
+
+
+def render_tts_speaker_bridge(
+    text_to_speak: str | None,
+    rate: float,
+    lang: str,
+    gender_pref: str,
+):
+    """Lightweight browser SpeechSynthesis controller styled in Milo Pastel."""
+    if not text_to_speak:
+        return
+
+    payload_json = json.dumps(
+        {
+            "text": text_to_speak,
+            "rate": rate,
+            "lang": lang,
+            "gender": gender_pref,
+        }
+    )
+
+    components.html(
+        f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <style>
+            @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700&display=swap');
+            * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+            body {{
+                background: transparent;
+                font-family: 'Plus Jakarta Sans', sans-serif;
+                color: #18181B;
+                overflow: hidden;
+            }}
+            .tts-bar {{
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+                background: rgba(255, 255, 255, 0.92);
+                border: 1.5px solid #FFFFFF;
+                border-radius: 999px;
+                padding: 8px 16px;
+                box-shadow: 0 8px 20px rgba(139, 92, 246, 0.12);
+            }}
+            .tts-status {{
+                font-size: 12px;
+                font-weight: 700;
+                color: #7C3AED;
+                display: flex;
+                align-items: center;
+                gap: 8px;
+            }}
+            .tts-btns {{
+                display: flex;
+                gap: 6px;
+            }}
+            button {{
+                background: #F5F3FF;
+                border: 1px solid rgba(139, 92, 246, 0.2);
+                color: #4C1D95;
+                border-radius: 999px;
+                padding: 5px 12px;
+                font-size: 11.5px;
+                font-weight: 600;
+                cursor: pointer;
+            }}
+            button:hover {{
+                background: #EDE9FE;
+            }}
+        </style>
+        </head>
+        <body>
+        <div class="tts-bar">
+            <div class="tts-status" id="ttsStatus">🔊 Milo is speaking...</div>
+            <div class="tts-btns">
+                <button type="button" id="pauseBtn">⏸ Pause</button>
+                <button type="button" id="resumeBtn">▶ Resume</button>
+                <button type="button" id="stopBtn">⏹ Stop</button>
+            </div>
+        </div>
+        <script>
+            const cfg = {payload_json};
+            const statusEl = document.getElementById("ttsStatus");
+            const synth = window.speechSynthesis;
+
+            function pickVoice() {{
+                const voices = synth.getVoices() || [];
+                if (!voices.length) return null;
+                const langPrefix = (cfg.lang || "en-US").split("-")[0].toLowerCase();
+                let pool = voices.filter(v => v.lang.toLowerCase().startsWith(langPrefix));
+                if (!pool.length) pool = voices;
+
+                if (cfg.gender === "Female") {{
+                    const f = pool.find(v => /female|zira|samantha|aria|google us english|heera/i.test(v.name));
+                    if (f) return f;
+                }} else if (cfg.gender === "Male") {{
+                    const m = pool.find(v => /male|david|mark|alex|daniel|ravi/i.test(v.name));
+                    if (m) return m;
+                }}
+                return pool[0];
+            }}
+
+            function startSpeaking() {{
+                if (!("speechSynthesis" in window)) {{
+                    statusEl.textContent = "Speech output unsupported in this browser.";
+                    return;
+                }}
+                synth.cancel();
+                const utter = new SpeechSynthesisUtterance(cfg.text);
+                utter.rate = cfg.rate || 1.0;
+                utter.lang = cfg.lang || "en-US";
+                const chosen = pickVoice();
+                if (chosen) utter.voice = chosen;
+
+                utter.onstart = () => {{ statusEl.textContent = "🔊 Milo is speaking..."; }};
+                utter.onend = () => {{ statusEl.textContent = "✓ Finished speaking"; }};
+                utter.onerror = () => {{ statusEl.textContent = "⚠ Voice playback interrupted"; }};
+                synth.speak(utter);
+            }}
+
+            document.getElementById("pauseBtn").onclick = () => {{
+                if (synth.speaking && !synth.paused) {{
+                    synth.pause();
+                    statusEl.textContent = "⏸ Speech paused";
+                }}
+            }};
+            document.getElementById("resumeBtn").onclick = () => {{
+                if (synth.paused) {{
+                    synth.resume();
+                    statusEl.textContent = "🔊 Milo is speaking...";
+                }}
+            }};
+            document.getElementById("stopBtn").onclick = () => {{
+                synth.cancel();
+                statusEl.textContent = "⏹ Speech stopped";
+            }};
+
+            if (synth.getVoices().length === 0) {{
+                synth.onvoiceschanged = startSpeaking;
+            }} else {{
+                startSpeaking();
+            }}
+        </script>
+        </body>
+        </html>
+        """,
+        height=54,
+    )
+
+
+def render_dedicated_voice_console():
+    """Screen 3: Pastel Voice Screen that auto-submits or manually submits directly to Streamlit chat."""
+    lang_code = st.session_state.voice_lang
+    rate_val = st.session_state.voice_rate
+    gender_pref = st.session_state.voice_gender_pref
+    latest_reply = ""
+    hist = get_chat_history(limit=20)
+    for m in reversed(hist):
+        if m.get("role") == "assistant":
+            latest_reply = clean_markdown_for_speech(m.get("content", ""))
+            break
+
+    config_json = json.dumps(
+        {
+            "lang": lang_code,
+            "rate": rate_val,
+            "gender": gender_pref,
+            "latestReply": latest_reply,
+            "autoSpeak": st.session_state.voice_auto_speak,
+        }
+    )
+
+    components.html(
+        f"""
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <style>
+            @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
+            * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+            body {{
+                background: transparent;
+                font-family: 'Plus Jakarta Sans', sans-serif;
+                color: #18181B;
+            }}
+            .voice-card {{
+                background: linear-gradient(165deg, rgba(235, 222, 252, 0.88) 0%, rgba(255, 255, 255, 0.88) 55%, rgba(253, 236, 224, 0.88) 100%);
+                border: 1.5px solid #FFFFFF;
+                border-radius: 32px;
+                padding: 26px 26px 22px 26px;
+                box-shadow: 0 20px 50px rgba(139, 92, 246, 0.12);
+            }}
+            .fading-prompt {{
+                font-size: 20px;
+                line-height: 1.45;
+                font-weight: 500;
+                letter-spacing: -0.3px;
+                background: linear-gradient(180deg, rgba(24, 24, 27, 0.24) 0%, rgba(24, 24, 27, 0.72) 45%, #18181B 100%);
+                -webkit-background-clip: text;
+                -webkit-text-fill-color: transparent;
+                margin-bottom: 14px;
+            }}
+            .transcript-box {{
+                width: 100%;
+                min-height: 62px;
+                background: rgba(255, 255, 255, 0.88);
+                border: 1.5px solid #FFFFFF;
+                border-radius: 18px;
+                padding: 12px 15px;
+                color: #18181B;
+                font-family: inherit;
+                font-size: 14.5px;
+                line-height: 1.5;
+                margin-bottom: 14px;
+                resize: vertical;
+                outline: none;
+                box-shadow: 0 6px 18px rgba(139, 92, 246, 0.06);
+            }}
+            .transcript-box:focus {{
+                border-color: #A78BFA;
+            }}
+            .auto-toggle-row {{
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 8px;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: #4B5563;
+                margin-bottom: 10px;
+            }}
+            .mic-center {{
+                text-align: center;
+                margin: 4px 0 16px 0;
+            }}
+            .listening-label {{
+                font-size: 13px;
+                font-weight: 600;
+                color: #374151;
+                margin-bottom: 14px;
+            }}
+            .mic-orb-btn {{
+                width: 74px;
+                height: 74px;
+                border-radius: 50%;
+                background: #FFFFFF;
+                border: 2px solid rgba(167, 139, 250, 0.35);
+                box-shadow: 0 0 0 12px rgba(255, 255, 255, 0.45), 0 12px 30px rgba(139, 92, 246, 0.22);
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                font-size: 28px;
+                color: #7C3AED;
+                cursor: pointer;
+                transition: transform 0.2s ease, box-shadow 0.2s ease;
+            }}
+            .mic-orb-btn:hover {{
+                transform: scale(1.05);
+            }}
+            .listening .mic-orb-btn {{
+                animation: pulseMic 1.2s ease-in-out infinite;
+                border-color: #8B5CF6;
+            }}
+            .bottom-wave-bar {{
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                margin-top: 8px;
+            }}
+            .circle-icon-btn {{
+                width: 42px;
+                height: 42px;
+                border-radius: 50%;
+                background: rgba(255, 255, 255, 0.9);
+                border: 1px solid #FFFFFF;
+                color: #18181B;
+                font-size: 16px;
+                cursor: pointer;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                box-shadow: 0 4px 14px rgba(139, 92, 246, 0.08);
+            }}
+            .circle-icon-btn:hover {{
+                background: #FFFFFF;
+                color: #7C3AED;
+            }}
+            .waveform {{
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 3px;
+                height: 32px;
+                flex: 1;
+            }}
+            .wave-bar {{
+                width: 2.5px;
+                background: #374151;
+                border-radius: 4px;
+                transition: height 0.2s ease;
+            }}
+            .listening .wave-bar {{
+                background: #7C3AED;
+                animation: waveDance 0.7s ease-in-out infinite alternate;
+            }}
+            .action-pills {{
+                display: flex;
+                justify-content: center;
+                gap: 8px;
+                margin-top: 14px;
+                flex-wrap: wrap;
+            }}
+            .pill-btn {{
+                background: rgba(255, 255, 255, 0.92);
+                border: 1px solid #FFFFFF;
+                border-radius: 999px;
+                padding: 8px 16px;
+                font-size: 12.5px;
+                font-weight: 700;
+                color: #4C1D95;
+                cursor: pointer;
+                box-shadow: 0 4px 12px rgba(139, 92, 246, 0.08);
+            }}
+            .pill-btn.primary {{
+                background: linear-gradient(135deg, #8B5CF6, #7C3AED);
+                color: #FFFFFF;
+                border: none;
+            }}
+            .pill-btn:hover {{
+                transform: translateY(-1px);
+            }}
+            @keyframes pulseMic {{
+                0%, 100% {{ box-shadow: 0 0 0 10px rgba(167, 139, 250, 0.25), 0 12px 28px rgba(139, 92, 246, 0.25); }}
+                50% {{ box-shadow: 0 0 0 20px rgba(167, 139, 250, 0.12), 0 12px 34px rgba(139, 92, 246, 0.35); }}
+            }}
+            @keyframes waveDance {{
+                0% {{ transform: scaleY(0.45); }}
+                100% {{ transform: scaleY(1.35); }}
+            }}
+        </style>
+        </head>
+        <body>
+        <div id="stage" class="voice-card">
+            <div class="fading-prompt">
+                Hey there, I'm Milo. How can I help you with today? Ask me anything: explanations, creative ideas, study help, or just a chat. I'm ready whenever you are. Feel free to start now, I'm listening, always, okay.
+            </div>
+
+            <textarea id="transcriptBox" class="transcript-box" placeholder="Tap the mic below and speak — your question will send automatically!"></textarea>
+
+            <div class="auto-toggle-row">
+                <input type="checkbox" id="autoSendChk" checked />
+                <label for="autoSendChk">Auto-send to Milo immediately after speaking</label>
+            </div>
+
+            <div class="mic-center">
+                <div id="statePill" class="listening-label">Tap mic to start listening...</div>
+                <button type="button" id="startBtn" class="mic-orb-btn" title="Start Listening">🎙️</button>
+            </div>
+
+            <div class="bottom-wave-bar">
+                <button type="button" id="clearTxtBtn" class="circle-icon-btn" title="Clear transcript">🗑️</button>
+                <div class="waveform" id="waveform"></div>
+                <button type="button" id="stopListenBtn" class="circle-icon-btn" title="Pause / Stop">⏸️</button>
+            </div>
+
+            <div class="action-pills">
+                <button type="button" id="sendNowBtn" class="pill-btn primary">✨ Send to Milo Now</button>
+                <button type="button" id="speakLastBtn" class="pill-btn">🔊 Speak Last Reply</button>
+                <button type="button" id="endVoiceBtn" class="pill-btn">⏹ Stop Audio</button>
+            </div>
+        </div>
+
+        <script>
+            const cfg = {config_json};
+            const stage = document.getElementById("stage");
+            const statePill = document.getElementById("statePill");
+            const transcriptBox = document.getElementById("transcriptBox");
+            const autoSendChk = document.getElementById("autoSendChk");
+            const startBtn = document.getElementById("startBtn");
+            const stopListenBtn = document.getElementById("stopListenBtn");
+            const clearTxtBtn = document.getElementById("clearTxtBtn");
+            const sendNowBtn = document.getElementById("sendNowBtn");
+            const speakLastBtn = document.getElementById("speakLastBtn");
+            const endVoiceBtn = document.getElementById("endVoiceBtn");
+
+            const waveContainer = document.getElementById("waveform");
+            const heights = [6, 12, 8, 18, 26, 14, 22, 10, 28, 16, 12, 24, 30, 18, 12, 26, 20, 10, 22, 14, 8, 14, 6];
+            heights.forEach((h, idx) => {{
+                const bar = document.createElement("div");
+                bar.className = "wave-bar";
+                bar.style.height = h + "px";
+                bar.style.animationDelay = (idx * 0.05) + "s";
+                waveContainer.appendChild(bar);
+            }});
+
+            function submitToParentStreamlit(textToSend) {{
+                const clean = (textToSend || "").trim();
+                if (!clean) {{
+                    statePill.textContent = "Speak or type a message first";
+                    return false;
+                }}
+                try {{
+                    const parentDoc = window.parent.document;
+                    const chatTextarea = parentDoc.querySelector('div[data-testid="stChatInput"] textarea');
+                    if (chatTextarea) {{
+                        const nativeSetter = Object.getOwnPropertyDescriptor(
+                            window.parent.HTMLTextAreaElement.prototype,
+                            "value"
+                        ).set;
+                        nativeSetter.call(chatTextarea, clean);
+                        chatTextarea.dispatchEvent(new Event("input", {{ bubbles: true }}));
+
+                        setTimeout(() => {{
+                            const sendBtn = parentDoc.querySelector('div[data-testid="stChatInput"] button');
+                            if (sendBtn && !sendBtn.disabled) {{
+                                sendBtn.click();
+                            }} else {{
+                                chatTextarea.dispatchEvent(
+                                    new KeyboardEvent("keydown", {{
+                                        key: "Enter",
+                                        code: "Enter",
+                                        keyCode: 13,
+                                        which: 13,
+                                        bubbles: true
+                                    }})
+                                );
+                            }}
+                        }}, 120);
+                        statePill.textContent = "🚀 Sending to Milo...";
+                        return true;
+                    }}
+                }} catch (err) {{
+                    console.error("Direct submit fallback:", err);
+                }}
+                statePill.textContent = "Could not auto-submit — please use the input box below.";
+                return false;
+            }}
+
+            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+            let recognition = null;
+            let isListening = false;
+            let capturedFinal = false;
+
+            if (!SpeechRecognition) {{
+                statePill.textContent = "Speech recognition unavailable in this browser (use Chrome/Edge)";
+                startBtn.disabled = true;
+            }} else {{
+                recognition = new SpeechRecognition();
+                recognition.lang = cfg.lang || "en-US";
+                recognition.interimResults = true;
+                recognition.continuous = false;
+
+                recognition.onstart = () => {{
+                    isListening = true;
+                    capturedFinal = false;
+                    stage.className = "voice-card listening";
+                    statePill.textContent = "Listening...";
+                }};
+
+                recognition.onresult = (event) => {{
+                    let finalTranscript = "";
+                    let interimTranscript = "";
+                    for (let i = event.resultIndex; i < event.results.length; ++i) {{
+                        if (event.results[i].isFinal) {{
+                            finalTranscript += event.results[i][0].transcript;
+                        }} else {{
+                            interimTranscript += event.results[i][0].transcript;
+                        }}
+                    }}
+                    if (finalTranscript) {{
+                        capturedFinal = true;
+                        transcriptBox.value = (transcriptBox.value + " " + finalTranscript).trim();
+                    }} else if (interimTranscript) {{
+                        statePill.textContent = "Hearing: " + interimTranscript;
+                    }}
+                }};
+
+                recognition.onerror = (event) => {{
+                    isListening = false;
+                    stage.className = "voice-card";
+                    statePill.textContent = event.error === "not-allowed"
+                        ? "Microphone permission denied in browser settings"
+                        : "Notice: " + event.error;
+                }};
+
+                recognition.onend = () => {{
+                    isListening = false;
+                    stage.className = "voice-card";
+                    const spokenText = transcriptBox.value.trim();
+                    if (spokenText && autoSendChk.checked && capturedFinal) {{
+                        submitToParentStreamlit(spokenText);
+                    }} else if (spokenText) {{
+                        statePill.textContent = "Ready — click 'Send to Milo Now'";
+                    }} else {{
+                        statePill.textContent = "Tap mic to start listening...";
+                    }}
+                }};
+            }}
+
+            startBtn.onclick = () => {{
+                if (!recognition || isListening) return;
+                window.speechSynthesis && window.speechSynthesis.cancel();
+                try {{
+                    recognition.start();
+                }} catch (e) {{}}
+            }};
+
+            stopListenBtn.onclick = () => {{
+                if (recognition && isListening) recognition.stop();
+                if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+                stage.className = "voice-card";
+                statePill.textContent = "Paused";
+            }};
+
+            clearTxtBtn.onclick = () => {{
+                transcriptBox.value = "";
+                statePill.textContent = "Cleared";
+            }};
+
+            sendNowBtn.onclick = () => {{
+                submitToParentStreamlit(transcriptBox.value);
+            }};
+
+            speakLastBtn.onclick = () => {{
+                if (!cfg.latestReply || !("speechSynthesis" in window)) return;
+                window.speechSynthesis.cancel();
+                const utter = new SpeechSynthesisUtterance(cfg.latestReply);
+                utter.lang = cfg.lang || "en-US";
+                utter.rate = cfg.rate || 1.0;
+                utter.onstart = () => {{
+                    stage.className = "voice-card listening";
+                    statePill.textContent = "Milo is speaking...";
+                }};
+                utter.onend = () => {{
+                    stage.className = "voice-card";
+                    statePill.textContent = "Tap mic to start listening...";
+                }};
+                window.speechSynthesis.speak(utter);
+            }};
+
+            endVoiceBtn.onclick = () => {{
+                if (recognition && isListening) recognition.stop();
+                if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+                stage.className = "voice-card";
+                statePill.textContent = "Stopped";
+            }};
+        </script>
+        </body>
+        </html>
+        """,
+        height=515,
     )
 
 
 # ============================================================
-# SIDEBAR
+# 5. TRANSLUCENT LIGHT GLASS SIDEBAR
 # ============================================================
 
 with st.sidebar:
-    st.markdown("# 🤖 MILO")
-    st.caption("PERSONAL AI WORKSPACE")
+    st.html("""
+    <div class="milo-brand-header">
+        <div class="milo-brand-orb-mini"></div>
+        <div class="milo-brand-name">Milo</div>
+        <span class="milo-brand-badge">AI</span>
+    </div>
+    """)
+
+    if st.button("＋  New Chat", key="sb_new_chat", type="primary", use_container_width=True):
+        archive_current_session_if_needed()
+        clear_chat()
+        st.session_state.show_onboarding = False
+        st.session_state.view_mode = "chat"
+        st.session_state.show_doc_drawer = False
+        st.session_state.speak_text_queue = None
+        st.rerun()
+
+    st.html('<div class="milo-sidebar-label">Screens & Modes</div>')
+
+    nav1, nav2 = st.columns(2)
+    with nav1:
+        if st.button(
+            "💬 Chat",
+            key="sb_mode_general",
+            type="primary" if st.session_state.chat_mode == "General Chat" and not st.session_state.show_onboarding else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.show_onboarding = False
+            st.session_state.view_mode = "chat"
+            st.session_state.chat_mode = "General Chat"
+            st.session_state.show_doc_drawer = False
+            st.rerun()
+    with nav2:
+        if st.button(
+            "📄 Docs",
+            key="sb_mode_doc",
+            type="primary" if st.session_state.chat_mode == "Document Chat" and not st.session_state.show_onboarding else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.show_onboarding = False
+            st.session_state.view_mode = "chat"
+            st.session_state.chat_mode = "Document Chat"
+            st.session_state.show_doc_drawer = True
+            st.rerun()
+
+    nav3, nav4 = st.columns(2)
+    with nav3:
+        if st.button("🎙 Voice", key="sb_voice_toggle", use_container_width=True):
+            st.session_state.show_onboarding = False
+            st.session_state.view_mode = "voice" if st.session_state.view_mode == "chat" else "chat"
+            st.rerun()
+    with nav4:
+        if st.button("🤖 Intro", key="sb_intro_toggle", use_container_width=True):
+            st.session_state.show_onboarding = True
+            st.rerun()
 
     st.divider()
 
-    st.session_state.chat_mode = st.radio(
-        "WORKSPACE",
-        ["General Chat", "Document Chat"],
-        index=(
-            0 if st.session_state.chat_mode == "General Chat"
-            else 1
-        ),
-    )
+    # Recent Conversations & History
+    st.html('<div class="milo-sidebar-label">Recent Conversations</div>')
+    current_hist = get_chat_history(limit=100)
+    if current_hist:
+        first_q = next((m.get("content", "") for m in current_hist if m.get("role") == "user"), "Active Chat")
+        short_q = html.escape((first_q[:32] + "...") if len(first_q) > 32 else first_q)
+        st.html(f"""
+        <div class="milo-history-pill">
+            <div>● {short_q}</div>
+            <div class="milo-history-meta">{st.session_state.chat_mode} · {len(current_hist)} msgs</div>
+        </div>
+        """)
 
-    if st.session_state.chat_mode == "Document Chat":
-        st.divider()
-        st.markdown("### 📄 DOCUMENT")
+    if st.session_state.session_threads:
+        for idx, thread in enumerate(st.session_state.session_threads[:5]):
+            if st.button(f"🕒 {thread['title']}", key=f"restore_thread_{idx}", use_container_width=True):
+                clear_chat()
+                for m in thread["messages"]:
+                    add_message(m.get("role", "user"), m.get("content", ""))
+                st.session_state.chat_mode = thread.get("mode", "General Chat")
+                st.session_state.show_onboarding = False
+                st.rerun()
+    elif not current_hist:
+        st.caption("No conversations yet.")
 
-        uploaded_file = st.file_uploader(
-            "Upload PDF or PowerPoint",
-            type=["pdf", "pptx"],
+    st.divider()
+
+    # Personalization & Theme
+    with st.expander("⚙ Profile & Pastel Theme", expanded=False):
+        st.session_state.user_name = st.text_input(
+            "Your Display Name (optional)",
+            value=st.session_state.user_name,
+            placeholder="Leave blank for general greeting",
+        )
+        st.session_state.theme_accent = st.selectbox(
+            "Pastel Gradient Theme",
+            list(ACCENT_PRESETS.keys()),
+            index=list(ACCENT_PRESETS.keys()).index(st.session_state.theme_accent),
         )
 
-        if uploaded_file:
-            if (
-                st.session_state.get("document_name")
-                != uploaded_file.name
-            ):
-                with st.spinner("Reading document..."):
-                    document_text, error = extract_document_text(
-                        uploaded_file
-                    )
+    # Voice & Reading Mode Settings
+    with st.expander("🔊 Response Mode (Voice vs Text)", expanded=False):
+        mode_choice = st.radio(
+            "Reply Preference",
+            ["📖 Text Read (Silent)", "🔊 Voice Sunna (Auto-Speak)"],
+            index=1 if st.session_state.voice_auto_speak else 0,
+        )
+        st.session_state.voice_auto_speak = mode_choice.startswith("🔊")
 
-                if error:
-                    st.error(error)
-                else:
-                    st.session_state.document_text = document_text
-                    st.session_state.document_name = uploaded_file.name
-                    st.success("Document loaded successfully!")
+        selected_lang_label = st.selectbox(
+            "Preferred Language",
+            list(LANG_OPTIONS.keys()),
+            index=list(LANG_OPTIONS.values()).index(st.session_state.voice_lang),
+        )
+        st.session_state.voice_lang = LANG_OPTIONS[selected_lang_label]
 
-        if st.session_state.get("document_name"):
-            st.caption(
-                f"Loaded: {st.session_state.document_name}"
-            )
+        st.session_state.voice_gender_pref = st.selectbox(
+            "Voice Profile",
+            ["Auto / Default", "Female", "Male"],
+            index=["Auto / Default", "Female", "Male"].index(st.session_state.voice_gender_pref),
+        )
+        st.session_state.voice_rate = st.slider(
+            "Speech Speed",
+            min_value=0.7,
+            max_value=1.5,
+            value=float(st.session_state.voice_rate),
+            step=0.1,
+        )
 
     st.divider()
-    st.markdown("### 🎵 AMBIENT AUDIO")
-    render_persistent_music_controller()
-
-    st.divider()
-
-    if st.button("🗑 Clear conversation", use_container_width=True):
+    if st.button("🗑 Clear Conversation", key="sb_clear_chat", use_container_width=True):
         clear_chat()
+        st.session_state.speak_text_queue = None
         st.rerun()
-
-    st.caption("MILO V4 · CINEMATIC EDITION")
 
 
 # ============================================================
-# CHAT DIALOG
+# 6. PROCESS QUEUED PROMPTS BEFORE RENDERING STREAM
 # ============================================================
 
-@st.dialog("MILO  /  AI WORKSPACE", width="large")
-def milo_chat_dialog():
-    pending_prompt = st.session_state.pop("quick_prompt", None)
-    if pending_prompt:
-        handle_user_prompt(pending_prompt)
-        st.rerun()
+if st.session_state.pending_prompt:
+    queued = st.session_state.pending_prompt
+    st.session_state.pending_prompt = None
+    st.session_state.show_onboarding = False
+    execute_milo_query(queued)
+    st.rerun()
 
-    mode_label = st.session_state.chat_mode.upper()
-    doc_name = st.session_state.get("document_name") or ""
-    safe_doc_name = html.escape(doc_name)
-    doc_badge = (
-        f'<span class="milo-doc-badge">📄 {safe_doc_name}</span>'
-        if st.session_state.chat_mode == "Document Chat" and doc_name
-        else ""
+
+# ============================================================
+# 7. MAIN WORKSPACE: ONBOARDING -> DASHBOARD -> VOICE / CHAT
+# ============================================================
+
+history = get_chat_history(limit=100)
+doc_name = st.session_state.get("document_name")
+doc_text = st.session_state.get("document_text", "")
+
+# Active TTS Player Bar ONLY when user explicitly triggers Listen or enables Voice Sunna
+if st.session_state.voice_enabled and st.session_state.speak_text_queue:
+    render_tts_speaker_bridge(
+        st.session_state.speak_text_queue,
+        st.session_state.voice_rate,
+        st.session_state.voice_lang,
+        st.session_state.voice_gender_pref,
     )
 
+# ------------------------------------------------------------
+# SCREEN 1: ONBOARDING SPLASH ("Meet Milo - Your Smart AI Assistant")
+# ------------------------------------------------------------
+if st.session_state.show_onboarding and not history:
+    render_expressive_onboarding_robot()
+
+    ob_c1, ob_c2, ob_c3 = st.columns([1.2, 2.2, 1.2])
+    with ob_c2:
+        if st.button("🤖   Get Started   ›››", key="onboard_get_started", type="primary", use_container_width=True):
+            st.session_state.show_onboarding = False
+            st.rerun()
+
+# ------------------------------------------------------------
+# SCREEN 3: DEDICATED VOICE CONVERSATION MODE
+# ------------------------------------------------------------
+elif st.session_state.view_mode == "voice":
+    top_v1, top_v2 = st.columns([1.3, 4])
+    with top_v1:
+        if st.button("← Back", key="voice_back_btn", use_container_width=True):
+            st.session_state.view_mode = "chat"
+            st.rerun()
+
+    render_dedicated_voice_console()
+
+# ------------------------------------------------------------
+# SCREEN 2A: DASHBOARD WELCOME SCREEN
+# ------------------------------------------------------------
+elif not history:
+    clean_user = (st.session_state.user_name or "").strip()
+    greeting_headline = f"Hello, {html.escape(clean_user)}" if clean_user else "Hello there!"
+
     st.html(f"""
-    <div class="milo-hud-bar">
-        <div class="milo-hud-left">
-            <span class="milo-mode-badge">● ACTIVE MODE / {mode_label}</span>
-            {doc_badge}
-        </div>
-        <div class="milo-telemetry-row">
-            <span>RADAR // <b>SYNCED</b></span>
-            <span>CORE // <b>MILO-V4</b></span>
-            <span>LINK // <b>ENCRYPTED</b></span>
-        </div>
+    <div style="margin-bottom:6px;">
+        <div class="milo-brand-chip">✦ Milo AI</div>
+    </div>
+
+    <div class="milo-welcome-wrap">
+        <div class="milo-pearl-orb"></div>
+        <h1 class="milo-hello-title">{greeting_headline}</h1>
+        <p class="milo-hello-sub">Milo is here to assist you!</p>
     </div>
     """)
 
-    qa1, qa2, qa3 = st.columns(3)
-    with qa1:
-        if st.button("✦ Instant Answers", key="qa_instant", use_container_width=True):
-            st.session_state.chat_mode = "General Chat"
-            st.session_state.quick_prompt = (
-                "Give me 3 fascinating insights or productive ideas I can explore right now."
-            )
-            st.rerun()
-    with qa2:
-        if st.button("⚡ Code & Logic", key="qa_code", use_container_width=True):
-            st.session_state.chat_mode = "General Chat"
-            st.session_state.quick_prompt = (
-                "Help me write, debug, or optimize code. Ask me what language or problem I'm working on."
-            )
-            st.rerun()
-    with qa3:
-        if st.button("📄 PDF & PPTX Analysis", key="qa_doc", use_container_width=True):
-            st.session_state.chat_mode = "Document Chat"
-            if st.session_state.get("document_text"):
-                st.session_state.quick_prompt = (
-                    "Summarize the uploaded document and highlight the top 5 key takeaways."
-                )
-            else:
-                add_message(
-                    "assistant",
-                    "Switched to **Document Chat** 📄 — upload your PDF or PPTX in the left sidebar and ask me anything about it!",
-                )
-            st.rerun()
+    # 2x2 Frosted White Action Cards
+    cards = [
+        {
+            "icon": "🎯",
+            "title": "Synthesize Data",
+            "desc": "Turn meeting notes into five key team points",
+            "prompt": "Synthesize my key meeting notes into five clear, actionable team bullet points.",
+            "mode": "General Chat",
+        },
+        {
+            "icon": "💡",
+            "title": "Creative Brainstorm",
+            "desc": "Create three taglines for a sustainable fashion brand",
+            "prompt": "Create three memorable, modern taglines for a sustainable fashion brand.",
+            "mode": "General Chat",
+        },
+        {
+            "icon": "🧩",
+            "title": "Explain Concept",
+            "desc": "Explain complex tech simply and quickly today",
+            "prompt": "Explain a complex technology topic simply and quickly using an everyday analogy.",
+            "mode": "General Chat",
+        },
+        {
+            "icon": "📄",
+            "title": "Analyze Document",
+            "desc": "Upload a PDF or PPTX and extract key insights fast",
+            "prompt": "Summarize the key insights, main arguments, and action items from my uploaded document.",
+            "mode": "Document Chat",
+        },
+    ]
 
-    history = get_chat_history(limit=100)
-
-    chat_container = st.container(height=390, border=True)
-    with chat_container:
-        if not history:
-            st.html("""
-            <div class="milo-empty-state">
-                <div class="milo-3d-stage">
-                    <div class="milo-3d-aura"></div>
-                    <div class="milo-radar-disc"></div>
-                    <div class="milo-3d-ring milo-ring-outer"></div>
-                    <div class="milo-3d-ring milo-ring-mid"></div>
-                    <div class="milo-3d-ring milo-ring-inner"></div>
-                    <div class="milo-core-orb">
-                        <div class="milo-core-bars">
-                            <span></span>
-                            <span></span>
-                            <span></span>
-                            <span></span>
-                            <span></span>
-                        </div>
-                    </div>
+    grid_r1 = st.columns(2)
+    for idx in [0, 1]:
+        c = cards[idx]
+        with grid_r1[idx]:
+            st.html(f"""
+            <div class="milo-grid-card">
+                <div class="milo-gc-header">
+                    <div class="milo-gc-icon">{c["icon"]}</div>
+                    <span class="milo-gc-arrow">↗</span>
                 </div>
-                <div class="milo-empty-tag">HOLOGRAPHIC RADAR ONLINE</div>
-                <div class="milo-empty-title">Hello! I'm MILO.</div>
-                <div class="milo-empty-sub">
-                    Tap any quick-access mode above or type below to start chatting, writing code, or analyzing documents.
-                </div>
+                <div class="milo-gc-title">{c["title"]}</div>
+                <div class="milo-gc-desc">{c["desc"]}</div>
             </div>
             """)
+            if st.button(f"Start {c['title']}", key=f"card_btn_{idx}", use_container_width=True):
+                st.session_state.chat_mode = c["mode"]
+                st.session_state.pending_prompt = c["prompt"]
+                st.rerun()
 
-        for message in history:
-            role = message.get("role", "assistant")
-            with st.chat_message(role):
-                st.markdown(message.get("content", ""))
+    grid_r2 = st.columns(2)
+    for offset, idx in enumerate([2, 3]):
+        c = cards[idx]
+        with grid_r2[offset]:
+            st.html(f"""
+            <div class="milo-grid-card">
+                <div class="milo-gc-header">
+                    <div class="milo-gc-icon">{c["icon"]}</div>
+                    <span class="milo-gc-arrow">↗</span>
+                </div>
+                <div class="milo-gc-title">{c["title"]}</div>
+                <div class="milo-gc-desc">{c["desc"]}</div>
+            </div>
+            """)
+            if st.button(f"Start {c['title']}", key=f"card_btn_{idx}", use_container_width=True):
+                st.session_state.chat_mode = c["mode"]
+                if c["mode"] == "Document Chat" and not st.session_state.get("document_text"):
+                    st.session_state.show_doc_drawer = True
+                else:
+                    st.session_state.pending_prompt = c["prompt"]
+                st.rerun()
 
-    question = st.chat_input("Message MILO...")
-
-    if question:
-        handle_user_prompt(question)
-        st.rerun()
-
-    col_spacer, col_close = st.columns([4, 1.3])
-    with col_close:
-        if st.button("Close workspace", use_container_width=True):
-            st.session_state.milo_open = False
-            st.rerun()
-
-
-# ============================================================
-# LANDING PAGE
-# ============================================================
-
-main_left, main_right = st.columns([1, 11])
-
-with main_right:
-    st.html("""
-    <div class="milo-ready-pill">
-        <span class="milo-ready-dot"></span>
-        SYSTEM READY
-    </div>
-
-    <div class="milo-welcome">
-        <span style="color:#ff304f;">◎</span>
-        &nbsp; Welcome! <b>MILO</b> is ready to assist you.
-    </div>
-
-    <div class="milo-hero">
-        <div class="milo-eyebrow">
-            PERSONAL ARTIFICIAL INTELLIGENCE
+# ------------------------------------------------------------
+# SCREEN 2B: ACTIVE CONVERSATION STREAM
+# ------------------------------------------------------------
+else:
+    doc_badge_html = (
+        f'<span class="milo-ctx-doc">📄 {html.escape(doc_name)} ({len(doc_text):,} chars)</span>'
+        if doc_name
+        else ""
+    )
+    st.html(f"""
+    <div class="milo-context-bar">
+        <div class="milo-ctx-left">
+            <span class="milo-ctx-mode">✦ {html.escape(st.session_state.chat_mode.upper())}</span>
+            {doc_badge_html}
         </div>
-
-        <h1 class="milo-title">MI<span>LO.</span></h1>
-
-        <div class="milo-subtitle">
-            Not just another chatbot.<br>
-            A smarter space to think, learn, create,<br>
-            and explore ideas with AI.
-        </div>
-
-        <div class="milo-meta">
-            <span class="dot">●</span> SYSTEM READY
-            &nbsp; / &nbsp; AI EXPERIENCE V4
+        <div style="font-size:11.5px;font-weight:600;color:#6B7280;">
+            {len(history)} msgs
         </div>
     </div>
     """)
 
-    st.write("")
+    for i, msg in enumerate(history):
+        role = msg.get("role", "assistant")
+        content = msg.get("content", "")
+        with st.chat_message(role):
+            st.markdown(content)
 
-    if st.button("ENTER MILO  →", key="enter_milo"):
-        st.session_state.milo_open = True
+            if role == "assistant":
+                is_last = i == len(history) - 1
+                act_cols = st.columns([1.15, 1.15, 1.45, 4.25] if is_last else [1.15, 1.15, 5.7])
+
+                with act_cols[0]:
+                    if st.session_state.voice_enabled:
+                        if st.button("🔊 Listen", key=f"tts_msg_{i}", use_container_width=True):
+                            st.session_state.speak_text_queue = clean_markdown_for_speech(content)
+                            st.session_state.speak_msg_index = i
+                            st.rerun()
+
+                with act_cols[1]:
+                    if st.button("📋 Copy", key=f"copy_msg_{i}", use_container_width=True):
+                        st.session_state[f"show_copy_{i}"] = not st.session_state.get(f"show_copy_{i}", False)
+
+                if is_last:
+                    with act_cols[2]:
+                        if st.button("↻ Retry", key=f"regen_msg_{i}", use_container_width=True):
+                            regenerate_last_response()
+                            st.rerun()
+
+                if st.session_state.get(f"show_copy_{i}", False):
+                    st.code(content, language="markdown")
+
+
+# ============================================================
+# 8. DOCUMENT UPLOAD DRAWER & SINGLE UNIFIED WHITE PILL BAR
+# ============================================================
+
+if st.session_state.show_doc_drawer or st.session_state.chat_mode == "Document Chat":
+    with st.expander(
+        f"📄 Document Workspace — {doc_name if doc_name else 'Drop PDF or PPTX here'}",
+        expanded=st.session_state.show_doc_drawer and not bool(doc_name),
+    ):
+        uploaded_file = st.file_uploader(
+            "Drag and drop a PDF or PowerPoint (.pptx) file",
+            type=["pdf", "pptx"],
+            key="milo_v4_doc_uploader",
+        )
+
+        if uploaded_file and st.session_state.get("document_name") != uploaded_file.name:
+            with st.spinner("Extracting document text..."):
+                extracted_text, error = extract_document_text(uploaded_file)
+
+            if error:
+                st.error(error)
+            else:
+                st.session_state.document_text = extracted_text
+                st.session_state.document_name = uploaded_file.name
+                st.session_state.chat_mode = "Document Chat"
+                st.session_state.show_onboarding = False
+                st.success(f"Loaded **{uploaded_file.name}** ({len(extracted_text):,} characters indexed).")
+                st.rerun()
+
+        if doc_name and doc_text:
+            preview_snippet = doc_text[:320].replace("\n", " ").strip()
+            st.caption(f"**Preview:** {preview_snippet}...")
+            d_col1, d_col2, d_col3 = st.columns([1.6, 1.6, 2.8])
+            with d_col1:
+                if st.button("✨ Summarize Doc", key="doc_quick_sum", use_container_width=True):
+                    st.session_state.chat_mode = "Document Chat"
+                    st.session_state.pending_prompt = (
+                        "Provide a clear, structured summary of this document including key takeaways."
+                    )
+                    st.rerun()
+            with d_col2:
+                if st.button("🗑 Remove Doc", key="doc_quick_clear", use_container_width=True):
+                    st.session_state.pop("document_text", None)
+                    st.session_state.pop("document_name", None)
+                    st.session_state.chat_mode = "General Chat"
+                    st.session_state.show_doc_drawer = False
+                    st.rerun()
+
+# Unified Single-Capsule Pill Bar matching reference:
+# [ ＋ ] [ Ask Milo anything... ] [ 📖 Text / 🔊 Voice ] [ 🎙 ] [ 🔵 ]
+composer_placeholder = (
+    f"Ask Milo about {doc_name}..."
+    if st.session_state.chat_mode == "Document Chat" and doc_name
+    else "Ask Milo anything..."
+)
+
+if history:
+    c_plus, c_input, c_mode, c_mic, c_wave, c_clear = st.columns(
+        [0.55, 4.75, 1.45, 0.55, 0.65, 0.55], gap="small"
+    )
+else:
+    c_plus, c_input, c_mode, c_mic, c_wave = st.columns(
+        [0.55, 5.25, 1.50, 0.55, 0.65], gap="small"
+    )
+    c_clear = None
+
+with c_plus:
+    plus_icon = "✕" if st.session_state.show_doc_drawer else "＋"
+    if st.button(plus_icon, key="pill_upload_btn", help="Upload PDF or PPTX Document", use_container_width=True):
+        st.session_state.show_onboarding = False
+        st.session_state.show_doc_drawer = not st.session_state.show_doc_drawer
+        if st.session_state.show_doc_drawer:
+            st.session_state.chat_mode = "Document Chat"
         st.rerun()
 
+with c_input:
+    user_prompt = st.chat_input(composer_placeholder)
 
-# ============================================================
-# OPEN WORKSPACE
-# ============================================================
+with c_mode:
+    # Inline toggle matching the "Think" slot in the reference image
+    mode_label = "🔊 Voice" if st.session_state.voice_auto_speak else "📖 Text"
+    mode_help = "Switch between Voice Sunna (Auto-Speak) and Text Read (Silent)"
+    if st.button(mode_label, key="pill_reply_mode_btn", help=mode_help, use_container_width=True):
+        st.session_state.voice_auto_speak = not st.session_state.voice_auto_speak
+        if not st.session_state.voice_auto_speak:
+            st.session_state.speak_text_queue = None
+        st.rerun()
 
-if st.session_state.milo_open:
-    milo_chat_dialog()
+with c_mic:
+    if st.button("🎙", key="pill_mic_btn", help="Voice Dictation", use_container_width=True):
+        st.session_state.show_onboarding = False
+        st.session_state.view_mode = "voice"
+        st.rerun()
+
+with c_wave:
+    # Circular blue primary button matching the far-right waveform orb in the reference
+    wave_icon = "💬" if st.session_state.view_mode == "voice" else "ılıl"
+    if st.button(
+        wave_icon,
+        key="pill_wave_btn",
+        type="primary",
+        help="Full Voice Conversation Mode",
+        use_container_width=True,
+    ):
+        st.session_state.show_onboarding = False
+        st.session_state.view_mode = "voice" if st.session_state.view_mode == "chat" else "chat"
+        st.rerun()
+
+if c_clear is not None:
+    with c_clear:
+        if st.button("🧹", key="pill_clear_btn", help="Clear Chat", use_container_width=True):
+            clear_chat()
+            st.session_state.speak_text_queue = None
+            st.rerun()
+
+if user_prompt:
+    st.session_state.show_onboarding = False
+    st.session_state.view_mode = "chat"
+    execute_milo_query(user_prompt)
+    st.rerun()
